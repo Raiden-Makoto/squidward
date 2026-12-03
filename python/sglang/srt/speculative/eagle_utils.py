@@ -886,6 +886,8 @@ def _tree_accept(
         SIMULATE_ACC_TOKEN_MODE,
         generate_simulated_accept_index,
         generate_simulated_accept_index_device,
+        generate_simulated_accept_index_tree,
+        simulated_accept_tree_supported,
     )
 
     device = batch.device
@@ -1177,11 +1179,14 @@ def _tree_accept(
                 "'real-draft-token'."
             )
 
+        # A draft tree (topk > 1) accepts a root path; a chain its first rows.
+        tree_path = simulated_accept_tree_supported(verify_input)
         if SIMULATE_ACC_TOKEN_MODE == "real-draft-token":
-            if verify_input.tree_topk != 1:
+            if verify_input.tree_topk != 1 and not tree_path:
                 raise ValueError(
                     "SGLANG_SIMULATE_ACC_LEN with real draft tokens currently "
-                    "requires speculative_eagle_topk=1."
+                    "requires speculative_eagle_topk=1, or an EAGLE draft tree "
+                    "on ROCm."
                 )
 
             # Use target argmax as the synthetic bonus for non-greedy requests.
@@ -1199,7 +1204,31 @@ def _tree_accept(
                 if bonus_predict is None:
                     bonus_predict = sampling_argmax(next_token_logits)
                 target_predict = bonus_predict.reshape(bs, verify_input.draft_token_num)
-        if chain:
+        if tree_path:
+            accept_index = generate_simulated_accept_index_tree(
+                verify_input=verify_input,
+                accept_index=accept_index,  # mutable
+                predict=predict,  # mutable
+                num_correct_drafts=num_correct_drafts,  # mutable
+                candidates=candidates,
+                target_predict=target_predict,
+                simulated_acc_len=simulated_acc_len,
+                simulate_acc_len=SIMULATE_ACC_LEN,
+                simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
+                generator=simulated_acc_len_rng,
+            )
+            # The accepted length follows each rank's own tree depth: every rank
+            # commits rank 0's path, as after a real tree verify.
+            tp_group = (
+                get_parallel().attn_tp_group
+                if is_dp_attention_enabled()
+                else get_parallel().tp_group
+            )
+            if tp_group.world_size > 1:
+                tp_group.broadcast(predict, src=0)
+                tp_group.broadcast(accept_index, src=0)
+                tp_group.broadcast(num_correct_drafts, src=0)
+        elif chain:
             accept_lens, accept_index = _chain_accept(
                 predict=predict,
                 accept_index=accept_index,
