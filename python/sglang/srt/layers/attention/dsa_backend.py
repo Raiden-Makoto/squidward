@@ -156,10 +156,6 @@ from sglang.srt.utils import (
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 _IS_GFX95 = is_gfx95_supported()
-if _IS_GFX95:
-    from sglang.srt.layers.attention.dsa import dsa_backend_hip
-
-
 # Measured crossovers between AITER sparse_mla_fwd and the Triton kernels.
 _GLM53_AITER_DECODE_MIN_TOKENS = 16
 _GLM53_AITER_PREFILL_MAX_TOKENS = 256
@@ -173,6 +169,9 @@ def _use_aiter_sparse_mla(dsa_impl: str, num_tokens: int, is_decode: bool) -> bo
         return num_tokens >= _GLM53_AITER_DECODE_MIN_TOKENS
     return num_tokens <= _GLM53_AITER_PREFILL_MAX_TOKENS
 
+
+if _IS_GFX95:
+    from sglang.srt.layers.attention.dsa import dsa_backend_hip
 
 if TYPE_CHECKING:
     from flash_mla.flash_mla_interface import FlashMLASchedMeta
@@ -1192,12 +1191,15 @@ class DeepseekSparseAttnBackend(
                 dsa_index_topk=self.dsa_index_topk,
                 dsa_index_kpool=self.dsa_index_kpool,
             )
-            if not self._triton_kpool_tail_supported:
+            if not self._triton_kpool_tail_supported and "triton" in (
+                self.dsa_prefill_impl,
+                self.dsa_decode_impl,
+            ):
                 raise ValueError(
                     "Triton with index_kpool > 1 is only validated for GLM-5.3 "
-                    "on gfx950 with BF16 Q/KV, 8 or 16 query heads, zero-width "
-                    "RoPE, 512-wide Q/KV/output, index_topk=2048, "
-                    "and index_kpool=4; got "
+                    "on gfx950 with BF16 queries, a BF16 or FP8 E4M3 KV cache, "
+                    "8 or 16 query heads, zero-width RoPE, 512-wide "
+                    "Q/KV/output, index_topk=2048, and index_kpool=4; got "
                     f"model_dtype={model_runner.dtype}, "
                     f"kv_cache_dtype={self.kv_cache_dtype}, "
                     f"num_q_heads={self.num_q_heads}, "
@@ -1207,15 +1209,17 @@ class DeepseekSparseAttnBackend(
                     f"index_topk={self.dsa_index_topk}, "
                     f"index_kpool={self.dsa_index_kpool}."
                 )
-        if (
-            "aiter_sparse_mla" in (self.dsa_prefill_impl, self.dsa_decode_impl)
-            and not self._triton_kpool_tail_supported
+        if "aiter_sparse_mla" in (self.dsa_prefill_impl, self.dsa_decode_impl) and (
+            not self._triton_kpool_tail_supported
+            or self.kv_cache_dtype != torch.bfloat16
         ):
             raise ValueError(
                 "aiter_sparse_mla is only validated for GLM-5.3 on gfx950 with "
                 "BF16 Q/KV, 8 or 16 query heads, zero-width RoPE, 512-wide "
-                "Q/KV/output, index_topk=2048, and index_kpool=4."
+                "Q/KV/output, index_topk=2048, and index_kpool=4; use the triton "
+                "DSA backends for an fp8_e4m3 KV cache."
             )
+
         self.sparse_prefill_small_heads = _small_heads_prefill_enabled(
             self.device_sm_major,
             self.kv_cache_dtype,
@@ -3223,14 +3227,6 @@ class DeepseekSparseAttnBackend(
                 v_head_dim=layer.v_head_dim,
             )
         elif dsa_impl in ("triton", "aiter_sparse_mla"):
-            if _use_aiter_sparse_mla(dsa_impl, q_nope.shape[0], is_decode=False):
-                return self._forward_aiter_sparse_mla(
-                    q_nope=q_nope,
-                    kv_cache=kv_cache,
-                    v_head_dim=layer.v_head_dim,
-                    page_table_1=page_table_1,
-                    sm_scale=layer.scaling,
-                )
             if (
                 dsa_impl == "triton"
                 and _is_hip
@@ -3252,12 +3248,21 @@ class DeepseekSparseAttnBackend(
                 )
             # the dcp_partial of _forward_flashmla_kv on gfx950's sharded index-K
             if (
-                _IS_GFX95
+                dsa_impl == "triton"
+                and _IS_GFX95
                 and self.dsa_shards_index_k
                 and forward_batch.forward_mode.is_target_verify()
             ):
                 return dsa_backend_hip.forward_triton_dcp_partial(
                     self, q_nope, q_rope, kv_cache, page_table_1, layer
+                )
+            if _use_aiter_sparse_mla(dsa_impl, q_nope.shape[0], is_decode=False):
+                return self._forward_aiter_sparse_mla(
+                    q_nope=q_nope,
+                    kv_cache=kv_cache,
+                    v_head_dim=layer.v_head_dim,
+                    page_table_1=page_table_1,
+                    sm_scale=layer.scaling,
                 )
             from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
                 triton_sparse_mla_fwd,
@@ -3615,14 +3620,6 @@ class DeepseekSparseAttnBackend(
                 v_head_dim=layer.v_head_dim,
             )
         elif dsa_impl in ("triton", "aiter_sparse_mla"):
-            if _use_aiter_sparse_mla(dsa_impl, q_nope.shape[0], is_decode=True):
-                return self._forward_aiter_sparse_mla(
-                    q_nope=q_nope,
-                    kv_cache=kv_cache,
-                    v_head_dim=layer.v_head_dim,
-                    page_table_1=page_table_1,
-                    sm_scale=layer.scaling,
-                )
             # CUDA keeps upstream's dispatch: #43735 wires DCP to the trtllm
             # backends, and this localized path has only been run on ROCm.
             if (
@@ -3645,6 +3642,14 @@ class DeepseekSparseAttnBackend(
             if _IS_GFX95 and self.dsa_shards_index_k:
                 return dsa_backend_hip.forward_triton_dcp_partial(
                     self, q_nope, q_rope, kv_cache, page_table_1, layer
+                )
+            if _use_aiter_sparse_mla(dsa_impl, q_nope.shape[0], is_decode=True):
+                return self._forward_aiter_sparse_mla(
+                    q_nope=q_nope,
+                    kv_cache=kv_cache,
+                    v_head_dim=layer.v_head_dim,
+                    page_table_1=page_table_1,
+                    sm_scale=layer.scaling,
                 )
             return self._forward_triton_decode(
                 q_nope=q_nope,
