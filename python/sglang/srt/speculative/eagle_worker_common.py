@@ -36,6 +36,7 @@ from sglang.srt.speculative.eagle_utils import (
 )
 from sglang.srt.speculative.spec_utils import (
     commit_mamba_states_after_verify,
+    draft_tree_node_rows,
     move_accept_tokens_to_target_kvcache,
     record_stream_each,
     record_stream_for_v2_verify,
@@ -589,6 +590,11 @@ def build_eagle_verify_input(
         seq_lens_sum=None,
         seq_lens_cpu=None,
         draft_probs=draft_probs,
+        draft_probs_row=(
+            draft_tree_node_rows(parent_list, top_scores_index)
+            if topk > 1 and draft_probs is not None
+            else None
+        ),
         prepared_out_cache_loc=prepared_out_cache_loc,
         prepared_mrope_positions=prepared_mrope_positions,
     )
