@@ -132,46 +132,47 @@ ms per decode iteration, TP0 trace, graphs-on, 68 iterations from captures 5 and
 
 Wall time of the iteration is 9.04 ms: 1.14 ms of draft steps, 7.11 ms of VERIFY and 0.43 ms of draft extend.
 
-## EXTEND — AgentX prefill chunks, TP4
+## EXTEND — 16,384-token prefill chunks, TP4
 
-ms per prefill chunk at batch size 1, TP0 trace, eager (chunks above 2,560 tokens do not replay a graph), same image, AITER, model, and settings as the tables above, from the earlier run on `0cec857c7e` (the stack without #51128, #52764 and #52765); the run on `efffab9e41` captured no chunk above 1,980 tokens. The 5,246-token chunk is from that run's capture 2 with a cached prefix of 144,896 tokens. The 16,384-token column is the mean of two chunks from a 3-step capture taken during its warm-up with an empty prefix cache.
+ms per prefill chunk at batch size 1, TP0 trace, eager (chunks above 2,560 tokens do not replay a graph), same source, image, AITER, model, and settings as the tables above, from a second run of the same command stopped after two captures during warm-up. The first column is the mean of 5 chunks from a 12-step capture taken as warm-up began (14,283 pooled index keys on average, about 57,000 tokens of context). The second is the mean of 26 chunks from a 40-step capture taken 20 s into AIPerf's cache-pressure warm-up (105,001 pooled index keys on average, about 420,000 tokens of context).
 
-| Component | MI355X kernel | 5,246 tokens ms | % of chunk | 16,384 tokens ms | % of chunk |
+| Component | MI355X kernel | 57K context ms | % of chunk | 420K context ms | % of chunk |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Sparse MLA | Triton `_sparse_mla_fwd_split_dim_kernel` | 13.6 | 7.9% | 39.8 | 6.8% |
-| DSA top-k | `topk_mode_1::topk_ragged_kpool_kernel` | 4.2 | 2.4% | 41.7 | 7.1% |
-| DSA MQA logits | Gluon `_gluon_fp8_mqa_logits_kernel` | 10.9 | 6.4% | 118.6 | 20.2% |
-| DSA prep/store + misc | `fast_hadamard_transform_kernel`, `_gather_index_k_scale_prefix_into_kernel`, `set_mla_kv_buffer_fp8_quant_kernel`, k-pool assemble and layout kernels | 1.3 | 0.7% | 3.8 | 0.6% |
-| **Attention subtotal** | | **29.9** | **17.5%** | **203.9** | **34.7%** |
-| MoE gate-up (gemm1) | AITER CK block-scale FP8 `kernel_moe_gemm_2lds` with fused SiLU-and-mul | 25.8 | 15.0% | 67.3 | 11.4% |
-| MoE down (gemm2) | AITER CK block-scale FP8 `kernel_moe_gemm_2lds` with routed-weight multiply | 20.2 | 11.8% | 57.7 | 9.8% |
-| MoE routing / sort | `opus_moe_sorting`, `grouped_topk_kernel`, `_fused_append_shared_experts_kernel` | 2.1 | 1.2% | 4.0 | 0.7% |
-| **MoE subtotal** | | **48.0** | **28.0%** | **129.0** | **21.9%** |
-| BF16 GEMM, hipBLASLt | `Cijk_*` (largest: `MT192x240x64` and `MT240x256x64`, 34 launches) | 16.5 | 9.6% | 40.2 | 6.8% |
-| BF16 GEMM, Triton | `gemm_kernel_0`, `triton_poi_fused__to_copy_gemm_a16w16_0` | 2.9 | 1.7% | 7.3 | 1.2% |
-| BF16 GEMM, AITER | `hgemm_bf16_t256x256x64x2_ks1_w2x4x1` | 0.8 | 0.5% | 0.0 | 0.0% |
-| Dense block-FP8 GEMM | AITER CK `kernel_gemm_xdl_cshuffle_v3_multi_d_blockscale_b_preshuffle` | 0.8 | 0.5% | 2.4 | 0.4% |
-| FP8 activation quant | AITER `dynamic_per_group_scaled_quant` | 1.4 | 0.8% | 4.0 | 0.7% |
-| Fused norm + FP8 quant | `_fused_flatten_fp8_group_quant_kernel`, `act_quant_kernel`, `_fused_rms_fp8_group_quant_kernel`, `add_rmsnorm_quant_kernel`, layer norm | 1.3 | 0.7% | 3.8 | 0.6% |
-| KDA state/output | HIP chunked prefill `kda_intra_kernel` and `kda_recur_*` | 4.4 | 2.6% | 11.0 | 1.9% |
-| Causal convolution | `_causal_conv1d_fwd_kernel` | 1.4 | 0.8% | 3.9 | 0.7% |
-| KDA gated RMSNorm | `layer_norm_gated_fwd_kernel` | 0.5 | 0.3% | 1.4 | 0.2% |
-| **Dense/KDA subtotal** | | **30.2** | **17.6%** | **74.0** | **12.6%** |
-| All-reduce | AITER `cross_device_reduce_2stage` at 5,246 tokens; RCCL `ncclDevKernel_Generic_1` at 16,384 tokens | 41.7 | 24.4% | 116.8 | 19.8% |
-| mHC pre RMSNorm | `mhc_pre_big_fuse_rmsnorm_kernel` | 3.6 | 2.1% | 10.6 | 1.8% |
-| mHC post | `mhc_post_kernel` | 5.6 | 3.2% | 16.9 | 2.9% |
-| mHC pre sqrsum | `mhc_pre_gemm_sqrsum_kernel` | 5.6 | 3.2% | 14.5 | 2.5% |
-| Other | PyTorch elementwise and index kernels, DtoD copies, fills, embedding, misc | 6.8 | 4.0% | 22.6 | 3.8% |
-| **Communication/norm subtotal** | | **63.3** | **36.9%** | **181.4** | **30.8%** |
-| **TOTAL** | | **171.4** | **100.0%** | **588.4** | **100.0%** |
-| Wall time of the chunk | | 173.2 | | 592.8 | |
+| Sparse MLA | Triton `_sparse_mla_fwd_split_dim_kernel` | 40.2 | 9.3% | 39.8 | 7.2% |
+| DSA top-k | `topk_mode_1::topk_ragged_kpool_kernel` | 6.2 | 1.4% | 33.4 | 6.0% |
+| DSA MQA logits | Gluon `_gluon_fp8_mqa_logits_kernel` | 10.4 | 2.4% | 96.7 | 17.4% |
+| DSA prep/store + misc | `fast_hadamard_transform_kernel`, `_gather_index_k_scale_prefix_into_kernel`, `set_mla_kv_buffer_fp8_quant_kernel`, k-pool assemble and layout kernels | 2.9 | 0.7% | 3.6 | 0.7% |
+| **Attention subtotal** | | **59.7** | **13.8%** | **173.5** | **31.2%** |
+| MoE gate-up (gemm1) | AITER CK block-scale FP8 `kernel_moe_gemm_2lds` with fused SiLU-and-mul | 67.9 | 15.7% | 67.5 | 12.1% |
+| MoE down (gemm2) | AITER CK block-scale FP8 `kernel_moe_gemm_2lds` with routed-weight multiply | 57.9 | 13.4% | 57.5 | 10.3% |
+| MoE routing / sort | `opus_moe_sorting`, `grouped_topk_kernel`, `_fused_append_shared_experts_kernel` | 4.0 | 0.9% | 4.0 | 0.7% |
+| **MoE subtotal** | | **129.7** | **30.1%** | **128.9** | **23.2%** |
+| BF16 GEMM, hipBLASLt | `Cijk_*` (`MT240x256x64` 34 launches, `MT256x256x64` 117, `MT160x128x128` 43, others 50) | 45.3 | 10.5% | 44.7 | 8.0% |
+| Dense FP8 GEMM and BF16 cast, Triton | `gemm_kernel_0`, `triton_poi_fused__to_copy_gemm_a16w16_0` | 5.7 | 1.3% | 5.5 | 1.0% |
+| FP8 activation quant | AITER `dynamic_per_group_scaled_quant` | 3.3 | 0.8% | 3.3 | 0.6% |
+| Fused norm + FP8 quant | `_fused_flatten_fp8_group_quant_kernel`, `add_rmsnorm_quant_kernel`, `act_quant_kernel`, layer norm | 3.7 | 0.9% | 3.7 | 0.7% |
+| KDA state/output | HIP chunked prefill `kda_intra_kernel` and `kda_recur_*` | 11.0 | 2.5% | 10.9 | 2.0% |
+| Causal convolution | `_causal_conv1d_fwd_kernel` | 3.9 | 0.9% | 3.9 | 0.7% |
+| KDA gated RMSNorm | `layer_norm_gated_fwd_kernel` | 1.4 | 0.3% | 1.4 | 0.3% |
+| **Dense/KDA subtotal** | | **74.3** | **17.2%** | **73.4** | **13.2%** |
+| All-reduce | RCCL `ncclDevKernel_Generic_1` | 118.6 | 27.5% | 118.7 | 21.4% |
+| mHC pre RMSNorm | `mhc_pre_big_fuse_rmsnorm_kernel` | 10.2 | 2.4% | 10.2 | 1.8% |
+| mHC post | `mhc_post_kernel` | 16.8 | 3.9% | 16.7 | 3.0% |
+| mHC pre sqrsum | `mhc_pre_gemm_sqrsum_kernel` | 14.5 | 3.4% | 14.5 | 2.6% |
+| Other | PyTorch elementwise and index kernels, DtoD copies, fills, embedding, misc | 8.0 | 1.9% | 19.6 | 3.5% |
+| **Communication/norm subtotal** | | **168.0** | **38.9%** | **179.7** | **32.3%** |
+| **TOTAL** | | **431.7** | **100.0%** | **555.5** | **100.0%** |
+| Wall time of the chunk | | 435.4 | | 559.4 | |
+| Kernel launches | | 2,132 | | 2,415 | |
 
-DSA MQA logits and DSA top-k run 12 launches each in the 5,246-token chunk and 96 launches each in a 16,384-token chunk. The 5,246-token chunk scores 5,246 rows against 37,632 pooled keys in one launch per layer; the 16,384-token chunks score about 132,000 pooled keys in eight slices of about 2,100 rows, each 1.12 GB of FP32 logits. Both score 200-217 billion row-key pairs per second. All four TP ranks score the same rows. The all-reduce runs 94 launches in both.
+DSA MQA logits and DSA top-k run 14 launches each per chunk at 57K context and 81 at 420K: the FP32 logits of 16,384 rows are scored in row slices that fit a budget of about 1.1 GB (`SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.04` of free memory), one slice per layer at short context and up to eight at long context. The kernel scores 200-217 billion row-key pairs per second at either context. All four TP ranks score the same 16,384 rows; the indexer row split of #52764 covers decode and VERIFY only.
 
-The hipBLASLt GEMMs of a 16,384-token chunk are the KDA packed input projection `[M, 4096] x [6416, 4096]` (34 launches, 22.5 ms), the KDA output projection `[M, 2048] x [4096, 2048]` (34 launches, 7.0 ms), the MoE router gate `[M, 4096] x [288, 4096]` (42 launches, 2.5 ms), KDA and MLA batched GEMMs (4.4 ms), and the MLA projection `[M, 1536] x [4096, 1536]` (11 launches, 1.8 ms). AITER's tuned BF16 table has no row for these shapes at prefill sizes and falls back to torch.
+The all-reduce runs 94 launches per chunk through RCCL: a 16,384-token BF16 tensor is 128 MiB, above the AITER custom all-reduce's 64 MiB cutoff.
 
-In the 1,980-token chunk of the run on `efffab9e41` (78.0 ms GPU-busy, graph replay), the two MoE GEMM stages take 26.8 ms (34.3%), the all-reduce 14.7 ms (18.8%), hipBLASLt BF16 GEMMs 7.4 ms (9.5%), sparse MLA 4.5 ms (5.7%) and MQA logits 3.7 ms (4.7%).
+The hipBLASLt GEMMs of a 16,384-token chunk are the KDA packed input projection `[M, 4096] x [6416, 4096]` (34 launches, 23.1 ms), the KDA output projection `[M, 2048] x [4096, 2048]` (34 launches, 7.0 ms), the MLA and DSA query projections `[M, 1536] x [4096, 1536]` (22 launches, 3.5 ms) and `[M, 4096] x [2048, 4096]` (11 launches, 2.2 ms), the MoE router gate `[M, 4096] x [288, 4096]` (42 launches, 2.5 ms), and KDA and MLA batched GEMMs (4.3 ms). AITER's tuned BF16 table has no row for these shapes at prefill sizes and falls back to torch.
 
-Prefill batches logged between the start of the measured phase and the last capture of the run on `efffab9e41` (600 TP0 batches, 2,688,833 new tokens, 67,863,296 cached tokens): chunks above 8,192 tokens are 19.7% of batches and 62.7% of new tokens; chunks of 2,561-8,192 tokens are 23.5% of batches and 23.8% of new tokens; chunks up to 2,560 tokens are 56.8% of batches and 13.5% of new tokens and all replay a CUDA graph.
+In the 1,980-token chunk of the measured-phase run (78.0 ms GPU-busy, graph replay), the two MoE GEMM stages take 26.8 ms (34.3%), the AITER custom all-reduce `cross_device_reduce_2stage` 14.7 ms (18.8%), hipBLASLt BF16 GEMMs 7.4 ms (9.5%), sparse MLA 4.5 ms (5.7%) and MQA logits 3.7 ms (4.7%).
 
-Raw artifacts of the EXTEND tables are under `/data2/macui/glm53_fp8_stack/agentx_c16_profile` on `smci355-ccs-aus-m12-17` (`torch_profile` and `torch_profile_check`).
+Prefill batches logged between the start of the measured phase and the last capture of the measured-phase run (600 TP0 batches, 2,688,833 new tokens, 67,863,296 cached tokens): chunks above 8,192 tokens are 19.7% of batches and 62.7% of new tokens; chunks of 2,561-8,192 tokens are 23.5% of batches and 23.8% of new tokens; chunks up to 2,560 tokens are 56.8% of batches and 13.5% of new tokens and all replay a CUDA graph.
+
+Raw artifacts of the EXTEND table are under `/data2/macui/glm53_fp8_stack/agentx_c16_prefill` on `smci355-ccs-aus-m12-17` (`torch_profile`, captures `p1` and `p2`).
