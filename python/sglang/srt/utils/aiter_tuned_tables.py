@@ -102,8 +102,22 @@ FMOE = AiterTable(
     ),
     kernel_cols=("block_m", "ksplit", "kernelName1", "kernelName2", "run_1stage"),
 )
+# the rows aiter reads instead of FMOE's when the model clamps SiLU (swiglu_limit); `_tag`
+# names the limit a row was tuned with
+FMOE_SWIGLU_LIMIT = AiterTable(
+    name="fmoe_swiglu_limit",
+    env="AITER_CONFIG_FMOE_SWIGLU_LIMIT",
+    key_cols=(*FMOE.key_cols, "_tag"),
+    kernel_cols=FMOE.kernel_cols,
+)
 
-TABLES = (A8W8_BLOCKSCALE_BPRESHUFFLE, A8W8_BPRESHUFFLE, GEMM_BF16, FMOE)
+TABLES = (
+    A8W8_BLOCKSCALE_BPRESHUFFLE,
+    A8W8_BPRESHUFFLE,
+    GEMM_BF16,
+    FMOE,
+    FMOE_SWIGLU_LIMIT,
+)
 
 
 def _norm(v):
