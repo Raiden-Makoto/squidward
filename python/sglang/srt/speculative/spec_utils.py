@@ -48,6 +48,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import (
     is_cuda,
+    is_hip,
     is_npu,
     is_xpu,
     next_power_of_2,
@@ -57,6 +58,7 @@ from sglang.srt.utils.common import fast_topk
 from sglang.srt.utils.nvtx_utils import forward_nvtx_range
 
 _is_cuda = is_cuda()
+_is_hip = is_hip()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
 
