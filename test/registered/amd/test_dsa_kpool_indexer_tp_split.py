@@ -135,8 +135,9 @@ def _unsplit_topk(indexer, x, next_n, metadata):
     )
 
 
-def _split_topk(indexer, x, next_n, metadata, world):
-    """Every rank's output; the second round sees all ranks' blocks."""
+def _split_topk(indexer, x, next_n, metadata, world, forward_batch=None):
+    """Every rank's output; the second round sees all ranks' blocks. With a
+    ``forward_batch``, verify rows are scored through the per-length work table."""
     mode = ForwardMode.TARGET_VERIFY if next_n > 1 else ForwardMode.DECODE
     group = _GatherGroup(world, blocks={})
     parallel = SimpleNamespace(attn_tp_group=group)
@@ -163,6 +164,8 @@ def _split_topk(indexer, x, next_n, metadata, world):
                     metadata=metadata,
                     num_q_padded=x.num_q_padded,
                     kv_block_size=BLOCK_KV,
+                    forward_batch=forward_batch,
+                    layer_id=rank,
                 )
                 if round_ == 1:
                     outs.append(out)
@@ -202,7 +205,12 @@ class TestKpoolIndexerTpSplit(CustomTestCase):
                     want = _unsplit_topk(indexer, x, next_n, metadata)
                     outs = _split_topk(indexer, x, next_n, metadata, world)
                     self.assertIsNotNone(outs)
-                    self.assertEqual(len(outs), world)
+                    if next_n > 1:
+                        # the same rows through the per-length work table
+                        outs += _split_topk(
+                            indexer, x, next_n, metadata, world, SimpleNamespace()
+                        )
+                    self.assertEqual(len(outs), world * (2 if next_n > 1 else 1))
                     for rank, got in enumerate(outs):
                         self.assertEqual(got.shape, want.shape, f"rank {rank}")
                         self.assertTrue(

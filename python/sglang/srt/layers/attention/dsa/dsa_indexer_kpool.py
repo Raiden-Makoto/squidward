@@ -1240,6 +1240,8 @@ class IndexerKPool(MultiPlatformOp):
                     metadata=metadata,
                     num_q_padded=num_q_padded,
                     kv_block_size=block_kv,
+                    forward_batch=forward_batch,
+                    layer_id=layer_id,
                 )
                 return topk_split
             mqa_schedule, mqa_waves_per_eu = None, None
@@ -1333,6 +1335,8 @@ class IndexerKPool(MultiPlatformOp):
         metadata: BaseIndexerMetadata,
         num_q_padded: int,
         kv_block_size: int,
+        forward_batch: Optional[ForwardBatch] = None,
+        layer_id: int = 0,
     ) -> torch.Tensor:
         """Score this rank's requests only, then all-gather the ranks' top-k.
 
@@ -1356,16 +1360,32 @@ class IndexerKPool(MultiPlatformOp):
             cols = self.index_topk + self.index_kpool - 1
             local = q_fp8.new_empty((rows_per, cols), dtype=torch.int32)
         else:
+            request_lens = mqa_seqlens[reqs]
+            mqa_schedule, mqa_waves_per_eu = None, None
+            # gfx950 MTP verify: this rank's requests keep the work table that splits
+            # each request's keys by its real length, one die per key range
+            if _is_gfx95_supported and forward_batch is not None:
+                mqa_schedule, mqa_waves_per_eu = (
+                    dsa_indexer_hip.grouped_logits_persistent_schedule(
+                        forward_batch,
+                        layer_id,
+                        request_lens,
+                        pool_max_seq_len,
+                        next_n,
+                    )
+                )
             logits = aiter_paged_mqa_logits(
                 q_fp8[rows],
                 kv_cache_fp8,
                 weights[rows],
-                mqa_seqlens[reqs],
+                request_lens,
                 mqa_block_tables[reqs],
                 pool_max_seq_len,
                 preshuffle=True,
                 kv_block_size=kv_block_size,
+                persistent_schedule=mqa_schedule,
                 next_n=next_n,
+                waves_per_eu=mqa_waves_per_eu,
             )
             pool_lens = pool_seqlens[rows]
             page_table_1, topk_offsets, _ = self._kpool_fused_topk_mapping(metadata)
