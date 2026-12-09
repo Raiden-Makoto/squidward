@@ -168,7 +168,7 @@ ms per prefill chunk at batch size 1, TP0 trace, eager (chunks above 2,560 token
 
 DSA MQA logits and DSA top-k run 12 launches each in the 5,246-token chunk and 96 launches each in a 16,384-token chunk. The 5,246-token chunk scores 5,246 rows against 37,632 pooled keys in one launch per layer; the 16,384-token chunks score about 132,000 pooled keys in eight slices of about 2,100 rows, each 1.12 GB of FP32 logits. Both score 200-217 billion row-key pairs per second. All four TP ranks score the same rows. The all-reduce runs 94 launches in both.
 
-The hipBLASLt GEMMs of a 16,384-token chunk are the KDA packed input projection `[M, 4096] x [6416, 4096]` (34 launches, 22.5 ms), the KDA output projection `[M, 2048] x [4096, 2048]` (34 launches, 7.0 ms), the MoE router gate `[M, 4096] x [288, 4096]` (42 launches, 2.5 ms), and KDA and MLA batched GEMMs (5.8 ms). AITER's tuned BF16 table has no row for these shapes at prefill sizes and falls back to torch.
+The hipBLASLt GEMMs of a 16,384-token chunk are the KDA packed input projection `[M, 4096] x [6416, 4096]` (34 launches, 22.5 ms), the KDA output projection `[M, 2048] x [4096, 2048]` (34 launches, 7.0 ms), the MoE router gate `[M, 4096] x [288, 4096]` (42 launches, 2.5 ms), KDA and MLA batched GEMMs (4.4 ms), and the MLA projection `[M, 1536] x [4096, 1536]` (11 launches, 1.8 ms). AITER's tuned BF16 table has no row for these shapes at prefill sizes and falls back to torch.
 
 In the 1,980-token chunk of the run on `efffab9e41` (78.0 ms GPU-busy, graph replay), the two MoE GEMM stages take 26.8 ms (34.3%), the all-reduce 14.7 ms (18.8%), hipBLASLt BF16 GEMMs 7.4 ms (9.5%), sparse MLA 4.5 ms (5.7%) and MQA logits 3.7 ms (4.7%).
 
