@@ -45,6 +45,7 @@ _TRITON_KERNELS = [
     ("lilicorr", "lilicorr_sample_path"),
     ("reject_sampling", "chain_speculative_sampling_triton"),
     ("target_only_sampling", "tree_speculative_sampling_target_only_triton"),
+    ("tree_reject_sampling", "tree_rejection_sampling"),
     ("acceptance_estimator", "predict_acceptance"),
     ("acceptance_estimator", "accumulate_acceptance_counts"),
     ("acceptance_estimator", "refit_acceptance"),

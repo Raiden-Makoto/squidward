@@ -6,6 +6,7 @@ from typing import Callable, List, Optional
 import torch
 
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
+from sglang.kernels.ops.sampling import softmax as sampling_softmax
 from sglang.kernels.ops.speculative.draft_topk import (
     DRAFT_TOPK_MAX_K,
     draft_topk_finalize,
@@ -118,6 +119,8 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
     draft_pp_context,
     draft_tp_context,
+    draft_tree_children,
+    draft_tree_root_proposal,
     get_plan_stream,
     load_token_map,
     renorm_draft_probs,
@@ -229,7 +232,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # a 154,880-token vocabulary on gfx950, the scan 15 us.
         self._fused_draft_topk = _is_hip and 2 <= (self.topk or 1) <= DRAFT_TOPK_MAX_K
         if get_spec().speculative_use_rejection_sampling:
-            assert self.topk == 1, "Chain speculative sampling supports only topk=1"
+            assert self.topk == 1 or _is_hip, (
+                "Rejection sampling verifies a draft tree (topk > 1) on ROCm only"
+            )
         # Decided in alloc_memory_pool, once init_lm_head has fixed the draft logits width.
         self.use_fused_draft_sample = False
         self.speculative_num_steps = get_spec().speculative_num_steps
@@ -955,6 +960,19 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         draft_probs_list: Optional[List[torch.Tensor]] = None
         if needs_draft_probs:
             draft_probs_list = [spec_info.draft_probs]
+        # A tree under rejection sampling: the children of every row are sampled
+        # (stochastic beam search) and the rows' distributions go to the verify.
+        sampled_tree = needs_draft_probs and self.topk > 1
+        row_u = child_u = row_greedy = None
+        if sampled_tree:
+            row_greedy = forward_batch.sampling_info.top_ks.view(-1) <= 1
+            topk_p, topk_index, child_u = draft_tree_children(
+                spec_info.draft_probs,
+                torch.zeros_like(spec_info.draft_probs[:, 0]),
+                self.topk,
+                row_greedy,
+            )
+            row_greedy = row_greedy.repeat_interleave(self.topk)
 
         topk1_chain_fits = (
             self.topk == 1
@@ -1024,6 +1042,19 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     score_list.append(tree_info[0])
                     token_list.append(tree_info[1])
                     parents_list.append(tree_info[2])
+                    if sampled_tree:
+                        # u of the rows this step forwards
+                        if i == 0:
+                            row_u = child_u.flatten()
+                        else:
+                            kept = tree_info[2] - (
+                                self.topk * self.topk * (i - 1) + self.topk
+                            )
+                            row_u = (
+                                child_u.view(-1, self.topk * self.topk)
+                                .gather(1, kept)
+                                .flatten()
+                            )
 
                 if i == self.speculative_num_steps - 1:
                     break
@@ -1056,7 +1087,19 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 maybe_detect_inf(
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
-                if needs_draft_probs:
+                if sampled_tree:
+                    probs = sampling_softmax(
+                        logits_output.next_token_logits,
+                        temperatures=forward_batch.sampling_info.temperatures.repeat_interleave(
+                            self.topk, dim=0
+                        ),
+                    )
+                    topk_p, topk_index, child_u = draft_tree_children(
+                        probs, row_u, self.topk, row_greedy
+                    )
+                    draft_probs_list.append(probs.view(-1, self.topk, probs.shape[-1]))
+                    forward_batch.positions.add_(1)
+                elif needs_draft_probs:
                     probs, topk_p, topk_index = sample_draft_proposal(
                         logits_output.next_token_logits,
                         forward_batch.sampling_info.temperatures,
@@ -1158,9 +1201,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         Row i holds the distribution for chain slot i + 1; the verify kernel reads
         row ``step - 1`` for slot ``step``. None means the proposal distribution
         was not collected: rejection sampling is off, or the batch is all-greedy.
+
+        A tree (topk > 1) stacks one distribution per forwarded draft row:
+        [bs, 1 + (steps - 1) * topk, vocab], the root's first.
         """
         if draft_probs_list is None:
             return None
+        if len(draft_probs_list) > 1 and draft_probs_list[1].dim() == 3:
+            return torch.cat(
+                [draft_probs_list[0].unsqueeze(1), *draft_probs_list[1:]], dim=1
+            )
         draft_probs = torch.stack(draft_probs_list, dim=1)
         if not self.draft_probs_need_vocab_scatter:
             return draft_probs
@@ -1433,7 +1483,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Assemble the next-iter draft spec_info from the extend output.
         use_rejection_sampling = get_spec().speculative_use_rejection_sampling
-        if use_rejection_sampling:
+        if use_rejection_sampling and self.topk > 1:
+            probs, topk_p, topk_index = draft_tree_root_proposal(
+                logits_output.next_token_logits,
+                batch.sampling_info.temperatures,
+                self.topk,
+            )
+        elif use_rejection_sampling:
             probs, topk_p, topk_index = sample_draft_proposal(
                 logits_output.next_token_logits,
                 batch.sampling_info.temperatures,
@@ -1627,6 +1683,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # The always-present strategy returns captured top-1 or invokes this
         # unchanged selected-row stock sampler.
         def stock_extend_tokens():
+            if get_spec().speculative_use_rejection_sampling and self.topk > 1:
+                return draft_tree_root_proposal(
+                    draft_logits_output.next_token_logits,
+                    batch.sampling_info.temperatures,
+                    self.topk,
+                )
             if get_spec().speculative_use_rejection_sampling:
                 return sample_draft_proposal(
                     draft_logits_output.next_token_logits,

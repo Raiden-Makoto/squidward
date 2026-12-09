@@ -1583,9 +1583,25 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
                 f"speculative_algorithm={cfg.speculative_algorithm}."
             )
         if cfg.speculative_eagle_topk != 1:
-            raise ValueError(
-                "--speculative-use-rejection-sampling requires --speculative-eagle-topk=1."
-            )
+            # A draft tree's rejection sampling (sampled children, the tree
+            # verify kernel) is validated on ROCm only.
+            if not get_platform().is_hip:
+                raise ValueError(
+                    "--speculative-use-rejection-sampling requires --speculative-eagle-topk=1."
+                )
+            if cfg.speculative_use_block_verification:
+                raise ValueError(
+                    "--speculative-use-block-verification requires --speculative-eagle-topk=1."
+                )
+            if (
+                cfg.enable_deterministic_inference
+                or cfg.speculative_token_map is not None
+            ):
+                raise ValueError(
+                    "--speculative-use-rejection-sampling with a draft tree "
+                    "(--speculative-eagle-topk > 1) supports neither deterministic "
+                    "inference nor a speculative token map."
+                )
         if cfg.enable_deterministic_inference and not cfg.device.startswith("cuda"):
             raise ValueError(
                 "Deterministic rejection sampling is currently supported only on "
