@@ -165,7 +165,7 @@ ms per prefill chunk at batch size 1, TP0 trace, eager (chunks above 2,560 token
 | Wall time of the chunk | | 435.4 | | 559.4 | |
 | Kernel launches | | 2,132 | | 2,415 | |
 
-DSA MQA logits and DSA top-k run 14 launches each per chunk at 57K context and 81 at 420K: the FP32 logits of 16,384 rows are scored in row slices that fit a budget of about 1.1 GB (`SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.04` of free memory), one slice per layer at short context and up to eight at long context. The kernel scores 200-217 billion row-key pairs per second at either context. All four TP ranks score the same 16,384 rows; the indexer row split of #52764 covers decode and VERIFY only.
+DSA MQA logits and DSA top-k run 14 launches each per chunk at 57K context and 81 at 420K: the FP32 logits of 16,384 rows are scored in row slices that fit a budget of about 1 GB (`SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.04` of free memory), one slice per layer at short context and up to eight at long context. The kernel scores 200-217 billion row-key pairs per second at either context. All four TP ranks score the same 16,384 rows; the indexer row split of #52764 covers decode and VERIFY only.
 
 The all-reduce runs 94 launches per chunk through RCCL: a 16,384-token BF16 tensor is 128 MiB, above the AITER custom all-reduce's 64 MiB cutoff.
 
