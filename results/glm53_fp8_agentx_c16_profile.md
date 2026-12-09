@@ -4,6 +4,26 @@ ms/decode iteration (draft steps, VERIFY, draft extend) at a VERIFY batch of 9-1
 
 The table values are GPU-busy time per iteration. A kernel record runs from dispatch to completion, so a kernel queued behind another is charged only the time after the previous completion; the rows sum to the GPU-busy time. An iteration is one GPU-side `scheduler.run_batch` window. The run returned 781 chat requests with status 200, 0 other, and 0 scheduler exceptions.
 
+## Lever ranking — excluding all-reduce and parity/faster rows
+
+| Rank | Lever | MI355X ms | % of total | Work class |
+| ---: | --- | ---: | ---: | --- |
+| 1 | MoE gate-up (gemm1) | 7.25 | 35.0% | Kernel work |
+| 2 | MoE down (gemm2) | 3.60 | 17.4% | Kernel work |
+| 3 | MoE routing / sort | 0.93 | 4.5% | Memory / launch work |
+| 4 | BF16 GEMM, hipBLASLt | 0.72 | 3.5% | Kernel work |
+| 5 | BF16 GEMM, AITER | 0.72 | 3.5% | Kernel work |
+| 6 | BF16 GEMM, Triton | 0.69 | 3.3% | Kernel work |
+| 7 | mHC pre RMSNorm | 0.52 | 2.5% | Kernel work |
+| 8 | KDA state/output | 0.48 | 2.3% | Kernel work |
+| 9 | FP8 activation quant | 0.45 | 2.2% | Memory / launch work |
+| 10 | Sparse MLA | 0.45 | 2.1% | Kernel work |
+| 11 | mHC pre sqrsum | 0.42 | 2.0% | Kernel work |
+| 12 | mHC post | 0.41 | 2.0% | Kernel work |
+| 13 | DSA top-k | 0.41 | 2.0% | Kernel work |
+| 14 | DSA MQA logits | 0.29 | 1.4% | Kernel work |
+| 15 | Dense block-FP8 GEMM | 0.24 | 1.2% | Kernel work |
+
 ## Attention
 
 | Component | MI355X kernel | MI355X ms | % of total | Launches |
@@ -57,33 +77,13 @@ In VERIFY the two stages together take 22.6 us per launch at 1 request (6 rows),
 
 The iteration splits into 1.53 ms of draft steps, 18.08 ms of VERIFY and 0.84 ms of draft extend.
 
-## Lever ranking — excluding all-reduce and parity/faster rows
-
-| Rank | Lever | MI355X ms | % of total | Work class |
-| ---: | --- | ---: | ---: | --- |
-| 1 | MoE gate-up (gemm1) | 7.25 | 35.0% | Kernel work |
-| 2 | MoE down (gemm2) | 3.60 | 17.4% | Kernel work |
-| 3 | MoE routing / sort | 0.93 | 4.5% | Memory / launch work |
-| 4 | BF16 GEMM, hipBLASLt | 0.72 | 3.5% | Kernel work |
-| 5 | BF16 GEMM, AITER | 0.72 | 3.5% | Kernel work |
-| 6 | BF16 GEMM, Triton | 0.69 | 3.3% | Kernel work |
-| 7 | mHC pre RMSNorm | 0.52 | 2.5% | Kernel work |
-| 8 | KDA state/output | 0.48 | 2.3% | Kernel work |
-| 9 | FP8 activation quant | 0.45 | 2.2% | Memory / launch work |
-| 10 | Sparse MLA | 0.45 | 2.1% | Kernel work |
-| 11 | mHC pre sqrsum | 0.42 | 2.0% | Kernel work |
-| 12 | mHC post | 0.41 | 2.0% | Kernel work |
-| 13 | DSA top-k | 0.41 | 2.0% | Kernel work |
-| 14 | DSA MQA logits | 0.29 | 1.4% | Kernel work |
-| 15 | Dense block-FP8 GEMM | 0.24 | 1.2% | Kernel work |
-
 Iteration time by VERIFY batch: 9.04 ms at 1 request (68 iterations), 10.37 ms at 2 (45), 12.45 ms at 4 (38), 20.93 ms at 9-10 (21), 22.05 ms at 11 (50). The two MoE GEMM stages take 2.07, 2.78, 4.72, 10.85 and 11.89 ms of it; the rest of the iteration takes 6.80 to 10.06 ms.
 
 Decode batch sizes logged between the start of the measured phase and the last capture (1,445 TP0 decode log lines): 1 request 41.7%, 2 requests 19.5%, 3-4 requests 21.5%, 5-8 requests 11.6%, 9-16 requests 5.7%. Decode is 86.4% of the captured time (3,135 of 3,627 ms) and EXTEND 8.9% (322 ms).
 
 Raw artifacts are under `/data2/macui/glm53_fp8_stack/agentx_c16_profile2` on `smci355-ccs-aus-m12-17`: `torch_profile` holds the 24 trace files (six captures, four ranks), `analysis` the per-iteration tables.
 
-### Decode iteration with and without #51128, #52764 and #52765
+## Decode iteration with and without #51128, #52764 and #52765
 
 Two separate AgentX runs with the same command, not an interleaved A/B: `0cec857c7e` is the stack without the three PRs (profiled 18:37-18:48 UTC), `efffab9e41` the stack above. Values are ms per decode iteration at the same VERIFY batch.
 
