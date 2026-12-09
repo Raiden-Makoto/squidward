@@ -19,11 +19,11 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe import get_moe_a2a_backend, get_moe_runner_backend
 from sglang.srt.model_loader.auto_loader import WeightsMapper
-from sglang.srt.models.deepseek_common.utils import _use_aiter_gfx95
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.glm5_next import (
     Glm5NextForConditionalGeneration,
     _dsa_qproj_to_bf16,
+    _use_aiter_gfx95,
 )
 from sglang.srt.utils import is_gfx95_supported, is_hip
 
