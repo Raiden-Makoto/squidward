@@ -163,22 +163,9 @@ from sglang.srt.utils import (
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 _IS_GFX95 = is_gfx95_supported()
-# Measured crossovers between AITER sparse_mla_fwd and the Triton kernels.
-_GLM53_AITER_DECODE_MIN_TOKENS = 16
-_GLM53_AITER_PREFILL_MAX_TOKENS = 256
-
-
-def _use_aiter_sparse_mla(dsa_impl: str, num_tokens: int, is_decode: bool) -> bool:
-    """aiter_sparse_mla keeps Triton outside the measured AITER-faster batch sizes."""
-    if dsa_impl != "aiter_sparse_mla":
-        return False
-    if is_decode:
-        return num_tokens >= _GLM53_AITER_DECODE_MIN_TOKENS
-    return num_tokens <= _GLM53_AITER_PREFILL_MAX_TOKENS
-
-
 if _IS_GFX95:
     from sglang.srt.layers.attention.dsa import dsa_backend_hip
+
 
 if TYPE_CHECKING:
     from flash_mla.flash_mla_interface import FlashMLASchedMeta
@@ -562,7 +549,6 @@ _DSA_IMPL_T: TypeAlias = Literal[
     "fa3",
     "tilelang",
     "triton",
-    "aiter_sparse_mla",
     "trtllm",
     "prims_ts",
     "intel_xpu",
@@ -1224,9 +1210,9 @@ class DeepseekSparseAttnBackend(
         )
         self.kv_cache_dtype = model_runner.kv_cache_dtype
         self._triton_kpool_tail_supported = False
-        if self.dsa_index_kpool > 1 and (
-            self.dsa_prefill_impl in ("triton", "aiter_sparse_mla")
-            or self.dsa_decode_impl in ("triton", "aiter_sparse_mla")
+        if self.dsa_index_kpool > 1 and "triton" in (
+            self.dsa_prefill_impl,
+            self.dsa_decode_impl,
         ):
             from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
                 can_use_glm53_triton_sparse_attention,
@@ -1264,17 +1250,6 @@ class DeepseekSparseAttnBackend(
                     f"index_topk={self.dsa_index_topk}, "
                     f"index_kpool={self.dsa_index_kpool}."
                 )
-        if "aiter_sparse_mla" in (self.dsa_prefill_impl, self.dsa_decode_impl) and (
-            not self._triton_kpool_tail_supported
-            or self.kv_cache_dtype != torch.bfloat16
-        ):
-            raise ValueError(
-                "aiter_sparse_mla is only validated for GLM-5.3 on gfx950 with "
-                "BF16 Q/KV, 8 or 16 query heads, zero-width RoPE, 512-wide "
-                "Q/KV/output, index_topk=2048, and index_kpool=4; use the triton "
-                "DSA backends for an fp8_e4m3 KV cache."
-            )
-
         self.sparse_prefill_small_heads = _small_heads_prefill_enabled(
             self.device_sm_major,
             self.kv_cache_dtype,
@@ -3304,10 +3279,9 @@ class DeepseekSparseAttnBackend(
                 sm_scale=layer.scaling,
                 v_head_dim=layer.v_head_dim,
             )
-        elif dsa_impl in ("triton", "aiter_sparse_mla"):
+        elif dsa_impl == "triton":
             if (
-                dsa_impl == "triton"
-                and _is_hip
+                _is_hip
                 and self.attn_dcp_size > 1
                 and not self.dsa_shards_index_k
                 and not dcp_gathered
@@ -3326,21 +3300,12 @@ class DeepseekSparseAttnBackend(
                 )
             # the dcp_partial of _forward_flashmla_kv on gfx950's sharded index-K
             if (
-                dsa_impl == "triton"
-                and _IS_GFX95
+                _IS_GFX95
                 and self.dsa_shards_index_k
                 and forward_batch.forward_mode.is_target_verify()
             ):
                 return dsa_backend_hip.forward_triton_dcp_partial(
                     self, q_nope, q_rope, kv_cache, page_table_1, layer
-                )
-            if _use_aiter_sparse_mla(dsa_impl, q_nope.shape[0], is_decode=False):
-                return self._forward_aiter_sparse_mla(
-                    q_nope=q_nope,
-                    kv_cache=kv_cache,
-                    v_head_dim=layer.v_head_dim,
-                    page_table_1=page_table_1,
-                    sm_scale=layer.scaling,
                 )
             from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
                 triton_sparse_mla_fwd,
@@ -3709,15 +3674,10 @@ class DeepseekSparseAttnBackend(
                 sm_scale=layer.scaling,
                 v_head_dim=layer.v_head_dim,
             )
-        elif dsa_impl in ("triton", "aiter_sparse_mla"):
+        elif dsa_impl == "triton":
             # CUDA keeps upstream's dispatch: #43735 wires DCP to the trtllm
             # backends, and this localized path has only been run on ROCm.
-            if (
-                dsa_impl == "triton"
-                and _is_hip
-                and self.attn_dcp_size > 1
-                and not self.dsa_shards_index_k
-            ):
+            if _is_hip and self.attn_dcp_size > 1 and not self.dsa_shards_index_k:
                 return self._forward_triton_dcp(
                     q_nope=q_nope,
                     q_rope=q_rope,
@@ -3732,14 +3692,6 @@ class DeepseekSparseAttnBackend(
             if _IS_GFX95 and self.dsa_shards_index_k:
                 return dsa_backend_hip.forward_triton_dcp_partial(
                     self, q_nope, q_rope, kv_cache, page_table_1, layer
-                )
-            if _use_aiter_sparse_mla(dsa_impl, q_nope.shape[0], is_decode=True):
-                return self._forward_aiter_sparse_mla(
-                    q_nope=q_nope,
-                    kv_cache=kv_cache,
-                    v_head_dim=layer.v_head_dim,
-                    page_table_1=page_table_1,
-                    sm_scale=layer.scaling,
                 )
             return self._forward_triton_decode(
                 q_nope=q_nope,
@@ -4805,36 +4757,6 @@ class DeepseekSparseAttnBackend(
             lengths=owned_counts,
         )
         return out.view(rows, heads, v_head_dim), lse
-
-    def _forward_aiter_sparse_mla(
-        self,
-        q_nope: torch.Tensor,
-        kv_cache: torch.Tensor,
-        v_head_dim: int,
-        page_table_1: torch.Tensor,
-        sm_scale: float,
-    ) -> torch.Tensor:
-        from aiter.ops.triton.attention.sparse_mla import sparse_mla_fwd
-
-        num_tokens, topk = page_table_1.shape
-        kv_indptr = torch.arange(
-            0,
-            (num_tokens + 1) * topk,
-            topk,
-            dtype=torch.int32,
-            device=q_nope.device,
-        )
-        out, _ = sparse_mla_fwd(
-            q_nope,
-            kv_cache.view(-1, kv_cache.shape[-1]),
-            kv_indptr,
-            page_table_1.reshape(-1),
-            sm_scale,
-            kv_lora_rank=v_head_dim,
-            qk_rope_head_dim=0,
-            has_invalid=True,
-        )
-        return out.unsqueeze(0)
 
     def _forward_intel_xpu_sparse_decode(
         self,
