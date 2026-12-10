@@ -76,9 +76,21 @@ assert ctypes.sizeof(Args) == 104, ctypes.sizeof(
 )  # must match static_assert(sizeof(Args) == 104) in down_prefill.hip
 
 
+def _aiter_splits_stage2() -> bool:
+    try:
+        from aiter.fused_moe import (  # noqa: F401
+            fused_moe_prepare_stage2,
+            fused_moe_run_stage2,
+        )
+    except ImportError:
+        return False
+    return True
+
+
 def down_prefill_enabled() -> bool:
     """True unless SGLANG_ROCM_MOE_DOWN_PREFILL=0, when the device is exactly gfx950 on ROCm >= 7.2 (the kernel
-    uses the scaled FP8 MFMA 16x16x128), hipcc is present, and no failure has disabled the kernel in this process."""
+    uses the scaled FP8 MFMA 16x16x128), hipcc is present, aiter exposes its down stage separately
+    (fused_moe_prepare_stage2), and no failure has disabled the kernel in this process."""
     global _available
     if not envs.SGLANG_ROCM_MOE_DOWN_PREFILL.get():
         return False
@@ -89,6 +101,7 @@ def down_prefill_enabled() -> bool:
             arch == "gfx950"
             and hip_version() >= (7, 2, 0)
             and os.path.exists(hipcc_path())
+            and _aiter_splits_stage2()
         )
     return _available and _disabled_reason is None
 

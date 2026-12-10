@@ -160,6 +160,8 @@ class TestInTreeTables(CustomTestCase):
             with self.subTest(table.name):
                 rows = tables.read_intree_rows(table, csvs)
                 self.assertFalse(rows.duplicated(subset=list(table.key_cols)).any())
+                if not hasattr(AITER_CONFIGS, table.attr):
+                    continue  # an older aiter without this table
                 stats, path = tables.install_intree_table(
                     table, csvs, out_dir=os.path.join(self.tmp, "out")
                 )

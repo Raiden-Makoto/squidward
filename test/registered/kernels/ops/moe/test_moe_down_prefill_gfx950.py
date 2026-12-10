@@ -10,7 +10,7 @@ import torch
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=40, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=40, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
 
 def _gfx950():
@@ -35,6 +35,10 @@ class TestMoeDownPrefillGfx950(CustomTestCase):
 
         from sglang.kernels.ops.moe import down_prefill_gfx950 as M
 
+        if not M.down_prefill_enabled():
+            raise unittest.SkipTest(
+                "needs ROCm >= 7.2, hipcc and an aiter with fused_moe_prepare_stage2"
+            )
         cls.M, cls.aiter, cls.dev = M, aiter, torch.device("cuda", 0)
         cls.extra = {"swiglu_limit": cls.LIMIT, "gate_mode": GateMode.SEPARATED.value}
         torch.manual_seed(0)

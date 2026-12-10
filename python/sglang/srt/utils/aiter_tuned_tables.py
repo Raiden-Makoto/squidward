@@ -318,11 +318,16 @@ def install_aiter_tuned_tables() -> Optional[dict]:
         import aiter  # noqa: F401
     except ImportError:
         return None
+    from aiter.jit.core import AITER_CONFIGS
+
     out_dir = intree_out_dir()
     report = {}
     for table in TABLES:
         csvs = table.csv_paths()
         if not csvs:
+            continue
+        if not hasattr(AITER_CONFIGS, table.attr):
+            report[table.name] = f"this aiter has no {table.env}"
             continue
         user = os.environ.get(table.env)
         if user and os.path.dirname(os.path.abspath(user)) != os.path.abspath(out_dir):
