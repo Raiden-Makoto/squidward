@@ -1198,44 +1198,9 @@ class DeepseekSparseAttnBackend(
             has_shared_kv_consumers=self.has_shared_kv_consumers,
         )
         self.kv_cache_dtype = model_runner.kv_cache_dtype
-        self._triton_kpool_tail_supported = False
-        if self.dsa_index_kpool > 1 and "triton" in (
-            self.dsa_prefill_impl,
-            self.dsa_decode_impl,
-        ):
-            from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
-                can_use_glm53_triton_sparse_attention,
-            )
-
-            topk_width = self.dsa_index_topk + self.dsa_index_kpool - 1
-            self._triton_kpool_tail_supported = can_use_glm53_triton_sparse_attention(
-                q_dtype=model_runner.dtype,
-                kv_dtype=self.kv_cache_dtype,
-                num_tokens=None,
-                num_heads=self.num_q_heads,
-                q_nope_dim=self.kv_lora_rank,
-                q_rope_dim=self.qk_rope_head_dim,
-                kv_dim=self.kv_cache_dim,
-                d_v=self.kv_lora_rank,
-                topk_width=topk_width,
-                dsa_index_topk=self.dsa_index_topk,
-                dsa_index_kpool=self.dsa_index_kpool,
-            )
-            if not self._triton_kpool_tail_supported:
-                raise ValueError(
-                    "Triton with index_kpool > 1 is only validated for GLM-5.3 "
-                    "on gfx950 with BF16 Q/KV, 8 or 16 query heads, zero-width "
-                    "RoPE, 512-wide Q/KV/output, index_topk=2048, "
-                    "and index_kpool=4; got "
-                    f"model_dtype={model_runner.dtype}, "
-                    f"kv_cache_dtype={self.kv_cache_dtype}, "
-                    f"num_q_heads={self.num_q_heads}, "
-                    f"q_nope_dim={self.kv_lora_rank}, "
-                    f"q_rope_dim={self.qk_rope_head_dim}, "
-                    f"kv_dim={self.kv_cache_dim}, "
-                    f"index_topk={self.dsa_index_topk}, "
-                    f"index_kpool={self.dsa_index_kpool}."
-                )
+        self._triton_kpool_tail_supported = self._resolve_triton_kpool_tail_supported(
+            model_runner.dtype
+        )
         self.sparse_prefill_small_heads = _small_heads_prefill_enabled(
             self.device_sm_major,
             self.kv_cache_dtype,
@@ -1360,6 +1325,47 @@ class DeepseekSparseAttnBackend(
             )
         else:
             self.workspace_buffer = None
+
+    def _resolve_triton_kpool_tail_supported(self, model_dtype: torch.dtype) -> bool:
+        """Raise unless a K-pool Triton selection is inside the GLM-5.3 envelope."""
+        if self.dsa_index_kpool <= 1 or "triton" not in (
+            self.dsa_prefill_impl,
+            self.dsa_decode_impl,
+        ):
+            return False
+        from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
+            can_use_glm53_triton_sparse_attention,
+        )
+
+        topk_width = self.dsa_index_topk + self.dsa_index_kpool - 1
+        if not can_use_glm53_triton_sparse_attention(
+            q_dtype=model_dtype,
+            kv_dtype=self.kv_cache_dtype,
+            num_tokens=None,
+            num_heads=self.num_q_heads,
+            q_nope_dim=self.kv_lora_rank,
+            q_rope_dim=self.qk_rope_head_dim,
+            kv_dim=self.kv_cache_dim,
+            d_v=self.kv_lora_rank,
+            topk_width=topk_width,
+            dsa_index_topk=self.dsa_index_topk,
+            dsa_index_kpool=self.dsa_index_kpool,
+        ):
+            raise ValueError(
+                "Triton with index_kpool > 1 is only validated for GLM-5.3 "
+                "on gfx950 with BF16 Q/KV, 8 or 16 query heads, zero-width "
+                "RoPE, 512-wide Q/KV/output, index_topk=2048, "
+                "and index_kpool=4; got "
+                f"model_dtype={model_dtype}, "
+                f"kv_cache_dtype={self.kv_cache_dtype}, "
+                f"num_q_heads={self.num_q_heads}, "
+                f"q_nope_dim={self.kv_lora_rank}, "
+                f"q_rope_dim={self.qk_rope_head_dim}, "
+                f"kv_dim={self.kv_cache_dim}, "
+                f"index_topk={self.dsa_index_topk}, "
+                f"index_kpool={self.dsa_index_kpool}."
+            )
+        return True
 
     def _make_aiter_dsa_decode_metadata_buffer(
         self,
