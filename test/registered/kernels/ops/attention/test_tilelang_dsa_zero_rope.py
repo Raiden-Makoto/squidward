@@ -92,6 +92,9 @@ class TestPackedRowInference(CustomTestCase):
             dict(num_tokens=8192, num_heads=16, kv_dtype=torch.float8_e4m3fnuz),
             dict(num_tokens=8192, num_heads=16, kv_dtype=torch.float32),
             dict(num_tokens=8192, num_heads=16, q_rope_dim=64),
+            dict(num_tokens=8192, num_heads=16, kv_dtype=torch.float8_e4m3fn),
+            dict(num_tokens=8192, num_heads=16, is_gfx95=False),
+            dict(num_tokens=8192, num_heads=32),
             dict(
                 num_tokens=8192,
                 num_heads=16,
@@ -125,6 +128,50 @@ class TestPackedRowInference(CustomTestCase):
         with patch.object(triton_sparse_mla, "is_gfx95_supported", return_value=True):
             self.assertTrue(gate(torch.float8_e4m3fn, 16, 512, 64, 576))
             self.assertFalse(gate(torch.float8_e4m3fn, 16, 512, 0, 512))
+
+    def test_glm53_triton_kpool_init_gate(self):
+        from sglang.kernels.ops.attention.dsa import triton_sparse_mla
+        from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+
+        def backend(**overrides):
+            fields = dict(
+                dsa_index_kpool=4,
+                dsa_index_topk=2048,
+                dsa_prefill_impl="triton",
+                dsa_decode_impl="triton",
+                kv_cache_dtype=torch.bfloat16,
+                num_q_heads=16,
+                kv_lora_rank=512,
+                qk_rope_head_dim=0,
+                kv_cache_dim=512,
+            )
+            return SimpleNamespace(**(fields | overrides))
+
+        resolve = DeepseekSparseAttnBackend._resolve_triton_kpool_tail_supported
+        fp8 = torch.float8_e4m3fn
+        with patch.object(triton_sparse_mla, "_IS_GFX95", True):
+            self.assertTrue(resolve(backend(), torch.bfloat16))
+            self.assertTrue(resolve(backend(num_q_heads=8), torch.bfloat16))
+            self.assertFalse(
+                resolve(
+                    backend(
+                        dsa_prefill_impl="tilelang",
+                        dsa_decode_impl="tilelang",
+                        kv_cache_dtype=fp8,
+                    ),
+                    torch.bfloat16,
+                )
+            )
+            self.assertFalse(
+                resolve(backend(dsa_index_kpool=1, kv_cache_dtype=fp8), torch.bfloat16)
+            )
+            # FP8 E4M3 KV is inside the envelope with #48806
+            self.assertTrue(resolve(backend(kv_cache_dtype=fp8), torch.bfloat16))
+            with self.assertRaises(ValueError):
+                resolve(backend(num_q_heads=32), torch.bfloat16)
+        with patch.object(triton_sparse_mla, "_IS_GFX95", False):
+            with self.assertRaises(ValueError):
+                resolve(backend(), torch.bfloat16)
 
     def test_glm53_2051_prune_selects_the_measured_config(self):
         from sglang.kernels.ops.attention.dsa import triton_sparse_mla
