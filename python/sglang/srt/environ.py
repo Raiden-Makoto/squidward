@@ -2609,6 +2609,9 @@ class Envs:
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)
     SGLANG_DSA_HIP_DISABLE_PRESHUFFLE = EnvBool(False)
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
+    # Split k-pool indexer prefill rows across attention-TP ranks and all-gather the
+    # top-k once query rows x pooled keys reach this many elements; 0 disables.
+    SGLANG_DSA_INDEXER_ROW_SPLIT_MIN_ELEMS = EnvInt(0)
     # Prefill indexer: bf16 instead of fp32 MQA logits, read by a bf16 top-k.
     SGLANG_DSA_INDEXER_BF16_LOGITS = EnvBool(False)
     SGLANG_ENABLE_PCG_DSV2_DUAL_STREAM = EnvBool(False)
