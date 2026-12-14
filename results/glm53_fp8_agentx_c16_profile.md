@@ -229,3 +229,19 @@ The kernel is 30% faster, no gain on AgentX. Ported as stack commit `7d4d29f966`
 | Total tok/s per GPU | 28,502 | 28,538 |
 
 Raw artifacts: `/data2/macui/glm53_fp8_stack/agentx_c16_prefill_mono_mhc_m15`, `agentx_c16_e2e_mono_mhc_m15` and `agentx_c16_e2e_mono_m15` on `smci355-ccs-aus-m15-21`.
+
+### Tuned BF16 GEMM rows for prefill shapes (in-tree AITER rows)
+
+hipBLASLt's default pick is within 5% of the best tuned kernel at the tuned size, and a row reused at a nearby size is slower. Best case 1.1 ms of a 405 ms 16,384-token chunk. No rows added, no code changed.
+
+| KDA input projection `[M, 4096] x [6416, 4096]`, us per GEMM, m15-21 | Default | Tuned rows (2,048 / 4,096 / 8,192 / 16,384) |
+| --- | ---: | ---: |
+| M = 2,048 | 91.8 | 87.4 |
+| M = 2,560 | 113.7 | 138.4 |
+| M = 8,192 | 335.1 | 324.0 |
+| M = 12,288 | 442.9 | 481.0 |
+| M = 16,384 | 649.4 | 616.4 |
+
+The KDA output projection `[M, 2048] x [4096, 2048]` and the query projection `[M, 1536] x [4096, 1536]` change by -5.9% to +13.9% and -4.3% to +12.3% over the same sizes.
+
+Raw artifacts: `/data2/macui/glm53_fp8_stack/bf16_gemm_tune_m15` on `smci355-ccs-aus-m15-21`.
