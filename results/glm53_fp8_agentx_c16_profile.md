@@ -1,8 +1,6 @@
 # GLM-5.3-Flash FP8 AgentX — c16, TP4 — MI355X (FP8 stack with the monokernel wide launch, 20261208 image)
 
-ms/decode iteration (draft steps, VERIFY, draft extend) at a VERIFY batch of 9-10 requests, TP0 trace (n_iter=492), graphs-on, AgentX concurrency 16 measured phase, 1,370 back-to-back captures of 3 scheduler steps (`/start_profile`, CPU and GPU activities) taken 5 min to 15 min into the measured phase, `RM/glm53-flash-fp8-agentx-stack` `173ef35828` (upstream main `f0707d2d2e` plus #41615, #48806, #53959, #54755, #55165, #56111, #51128, #52764, #52765, #57120, with the draft `lm_head` kept in BF16) run from `/sgl-workspace/squidward` in `macui-glm53-fp8-agentx` on `smci355-ccs-aus-m12-17`, AITER `09497204a2`, FlyDSL 0.5.0, with `--enable-amd-monokernel` and the monokernel of sgl-amd-mono#329 (`3716c4919c`: sgl-amd-mono main `f7dbb64e7a` plus sgl-amd-mono #186 and #268) from `/sgl-workspace/sgl-amd-mono-fp8-wide`; `ROCM_QUICK_REDUCE_QUANTIZATION=NONE`, `AITER_QUICK_REDUCE_QUANTIZATION=NONE`, `SGLANG_SIMULATE_ACC_LEN=3.6`, `SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.04`. MI355X image `rocm/sgl-dev:v1.0.0-rocm724-mi35x-20261208`, model `zai-org/GLM-5.3-Flash` snapshot `03eb5366286afd40d2221b1d9c63a6dd1ba4832e` (block-128 FP8, no `--quantization`), TP4 on GPUs 0-3, MTP 5 steps with 6 draft tokens, FP8 E4M3 KV, Triton DSA, BF16 KDA state, ReplaySSM, chunked prefill 16,384, mamba ratio 0.5, memory fraction 0.85, no HiCache.
-
-The table values are GPU-busy time per iteration. A kernel record runs from dispatch to completion, so a kernel queued behind another is charged only the time after the previous completion; the rows sum to the GPU-busy time. An iteration is one GPU-side `scheduler.run_batch` window. The run returned 739 chat requests with status 200, 0 other, and 0 scheduler exceptions. All four ranks logged the monokernel on target verify.
+GPU-busy ms/decode iteration (draft steps, VERIFY, draft extend) at a VERIFY batch of 9-10 requests, TP0 trace (n_iter=492), graphs-on, AgentX concurrency 16 measured phase, 1,370 back-to-back captures of 3 scheduler steps (`/start_profile`, CPU and GPU activities) taken 5 min to 15 min into the measured phase, `RM/glm53-flash-fp8-agentx-stack` `173ef35828` (upstream main `f0707d2d2e` plus #41615, #48806, #53959, #54755, #55165, #56111, #51128, #52764, #52765, #57120, with the draft `lm_head` kept in BF16) run from `/sgl-workspace/squidward` in `macui-glm53-fp8-agentx` on `smci355-ccs-aus-m12-17`, AITER `09497204a2`, FlyDSL 0.5.0, with `--enable-amd-monokernel` and the monokernel of sgl-amd-mono#329 (`3716c4919c`: sgl-amd-mono main `f7dbb64e7a` plus sgl-amd-mono #186 and #268) from `/sgl-workspace/sgl-amd-mono-fp8-wide`; `ROCM_QUICK_REDUCE_QUANTIZATION=NONE`, `AITER_QUICK_REDUCE_QUANTIZATION=NONE`, `SGLANG_SIMULATE_ACC_LEN=3.6`, `SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.04`. MI355X image `rocm/sgl-dev:v1.0.0-rocm724-mi35x-20261208`, model `zai-org/GLM-5.3-Flash` snapshot `03eb5366286afd40d2221b1d9c63a6dd1ba4832e` (block-128 FP8, no `--quantization`), TP4 on GPUs 0-3, MTP 5 steps with 6 draft tokens, FP8 E4M3 KV, Triton DSA, BF16 KDA state, ReplaySSM, chunked prefill 16,384, mamba ratio 0.5, memory fraction 0.85, no HiCache.
 
 ## Lever ranking — excluding all-reduce and parity/faster rows
 
@@ -41,8 +39,6 @@ The table values are GPU-busy time per iteration. A kernel record runs from disp
 | Routing / sort | `opus_moe_sorting` (86 launches, two phases per layer); routers and small sort of the layers outside the wide launch (10) | 0.44 | 2.7% | 96 |
 | **MoE subtotal** | | **8.16** | **49.5%** | **190** |
 
-Both stages run `kernel_moe_gemm` at every batch size; from 33 rows the block size comes from the row table of #57120. The routed experts stay on SGLang's AITER path under the wide launch; the router of the covered layers runs inside the launch.
-
 ## Monokernel
 
 | Component | MI355X kernel | MI355X ms | % of total | Launches |
@@ -50,8 +46,6 @@ Both stages run `kernel_moe_gemm` at every batch size; from 33 rows the block si
 | Wide layer launch, layer body | FlyDSL `g53w_layer_r72_t6_tp4_s1_iw1_route_t11_b1` | 2.79 | 16.9% | 31 |
 | Wide layer launch, seams of the DSA layers | `g53w_layer_r72_t6_tp4_s1_iw1_route_t11_b0` (11 launches), `g53w_layer_r72_t6_tp4_s1_iw1_agate_*_b0` (11) | 0.59 | 3.6% | 22 |
 | **Monokernel subtotal** | | **3.38** | **20.5%** | **53** |
-
-9-10 requests (54-60 rows) run the 72-row build; the builds are 18, 24, 36, 48, 72, 96, 144 and 192 rows. Against the same stack without the monokernel (table below), the launch takes the place of the KDA kernels (35 launches down to 4), the mHC kernels (270 down to 19), the custom all-reduce (106 down to 23), the per-layer routers (86 down to 2) and BF16 GEMMs (202 down to 109).
 
 ## Dense GEMM
 
@@ -84,17 +78,11 @@ Both stages run `kernel_moe_gemm` at every batch size; from 33 rows the block si
 | **TOTAL** | | **16.49** | **100.0%** | **813** |
 | Wall time of the iteration | | 16.59 | | |
 
-The iteration splits into 1.37 ms of draft steps, 14.05 ms of VERIFY and 0.72 ms of draft extend.
-
-Iteration time by VERIFY batch: 8.69 ms at 1 request (610 iterations), 10.20 ms at 2 (532), 10.67 ms at 3 (577), 11.51 ms at 4 (417), 13.94 ms at 5-8 (1,120), 16.59 ms at 9-10 (492), 17.33 ms at 11 (165), 17.85 ms at 12-13 (90). The two MoE GEMM stages take 2.01, 3.12, 3.93, 4.48, 6.08, 7.72, 8.31 and 8.72 ms of it. The wide launch takes 2.49 ms at 3 requests, 2.55 at 4, 2.93 at 5-8, 3.38 at 9-10, 3.43 at 11 and 3.51 at 12-13; steps of 1 and 2 requests run SGLang's path.
-
-Decode batch sizes logged between the start of the measured phase and the last capture (1,208 TP0 decode log lines): 1 request 31.4%, 2 requests 18.0%, 3-4 requests 26.0%, 5-8 requests 16.4%, 9-16 requests 8.3%. 50.7% of the lines are at 3 or more requests.
-
-Raw artifacts are under `/data2/macui/glm53_fp8_stack/agentx_c16_profile_mono` on `smci355-ccs-aus-m12-17`: `torch_profile` holds the 5,480 trace files (1,370 captures, four ranks), `analysis` the per-iteration tables.
+Raw artifacts: `/data2/macui/glm53_fp8_stack/agentx_c16_profile_mono` on `smci355-ccs-aus-m12-17`.
 
 ## Decode iteration with and without the monokernel
 
-Two separate AgentX runs with the same command, not an interleaved A/B: the first column of each pair is the stack at `b50f9511f8` without `--enable-amd-monokernel` (profiled December 11, 00:07-00:30 UTC, with the same capture procedure, 1,376 captures), the second the run above. Values are ms per decode iteration at the same VERIFY batch.
+ms per decode iteration. Without: the stack at `b50f9511f8` without `--enable-amd-monokernel`, same capture procedure.
 
 | Component | 9-10 requests, without | 9-10 requests, with | 4 requests, without | 4 requests, with |
 | --- | ---: | ---: | ---: | ---: |
@@ -113,11 +101,19 @@ Two separate AgentX runs with the same command, not an interleaved A/B: the firs
 | DSA MQA logits | 0.28 | 0.28 | 0.13 | 0.13 |
 | Draft stage | 1.41 | 1.37 | 1.15 | 1.17 |
 
-With the monokernel the iteration is 5.6% shorter at 9-10 requests and 8.7% shorter at 4 requests. Across batch sizes it goes from 11.59 to 10.67 ms at 3 requests, 14.86 to 13.94 ms at 5-8 and 18.87 to 17.33 ms at 11. At 1 and 2 requests the wide launch does not run and the iteration is 8.64 and 10.11 ms without, 8.69 and 10.20 ms with.
+| VERIFY batch (requests) | Iterations, with | Without | With | MoE GEMMs, with | Wide launch, with |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 610 | 8.64 | 8.69 | 2.01 | - |
+| 2 | 532 | 10.11 | 10.20 | 3.12 | - |
+| 3 | 577 | 11.59 | 10.67 | 3.93 | 2.49 |
+| 4 | 417 | 12.61 | 11.51 | 4.48 | 2.55 |
+| 5-8 | 1,120 | 14.86 | 13.94 | 6.08 | 2.93 |
+| 9-10 | 492 | 17.57 | 16.59 | 7.72 | 3.38 |
+| 11 | 165 | 18.87 | 17.33 | 8.31 | 3.43 |
 
 ## Decode — VERIFY batch of 1 request
 
-ms per decode iteration, TP0 trace, graphs-on, 610 iterations, same source, image, AITER, model, and settings as the tables above. The wide launch does not run at 1 request.
+ms per decode iteration, TP0 trace, graphs-on, 610 iterations. The wide launch does not run at 1 request.
 
 | Component | MI355X kernel | MI355X ms/step | % of step | Launches |
 | --- | --- | ---: | ---: | ---: |
@@ -143,11 +139,9 @@ ms per decode iteration, TP0 trace, graphs-on, 610 iterations, same source, imag
 | Other | allgather, RCCL broadcast, elementwise, DtoD copies and fills, metadata copies, embedding, draft top-1 and softcap, misc | 0.61 | 7.0% | 130 |
 | **TOTAL** | | **8.61** | **100.0%** | **1,185** |
 
-Wall time of the iteration is 8.69 ms: 1.10 ms of draft steps, 6.86 ms of VERIFY and 0.41 ms of draft extend.
-
 ## EXTEND — 16,384-token prefill chunks, TP4
 
-ms per prefill chunk at batch size 1, TP0 trace, eager (chunks above 2,560 tokens do not replay a graph), same source, image, AITER, model, monokernel and settings as the tables above, from a second run of the same command stopped during warm-up, with back-to-back captures of 2 scheduler steps and `record_shapes`. The first column is the mean of 4 chunks captured in the 10 s after warm-up began (16,139 pooled index keys on average, about 65,000 tokens of context). The second is the mean of 9 chunks captured from 20 s to 45 s into AIPerf's cache-pressure warm-up (109,480 pooled index keys on average, about 438,000 tokens of context).
+ms per prefill chunk at batch size 1, TP0 trace, eager, back-to-back captures of 2 scheduler steps during warm-up. First column: 4 chunks at 16,139 pooled index keys (about 65,000 tokens of context). Second: 9 chunks at 109,480 pooled index keys (about 438,000 tokens).
 
 | Component | MI355X kernel | 65K context ms | % of chunk | 438K context ms | % of chunk |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -178,16 +172,4 @@ ms per prefill chunk at batch size 1, TP0 trace, eager (chunks above 2,560 token
 | Wall time of the chunk | | 408.0 | | 519.8 | |
 | Kernel launches | | 2,242 | | 2,484 | |
 
-The monokernel does not run in prefill: neither column has a `g53w` launch. Without `--enable-amd-monokernel` the same procedure measured 405.7 ms at 15,834 pooled index keys and 518.7 ms at 117,980.
-
-DSA MQA logits and DSA top-k run 18 launches each per chunk at 65K context and 77 at 438K: the FP32 logits of 16,384 rows are scored in row slices that fit a budget of about 1 GB (`SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.04` of free memory), one slice per layer at short context and up to eight at long context. All four TP ranks score the same 16,384 rows; the indexer row split of #52764 covers decode and VERIFY only.
-
-The all-reduce runs 94 launches per chunk through RCCL: a 16,384-token BF16 tensor is 128 MiB, above the AITER custom all-reduce's 64 MiB cutoff.
-
-The hipBLASLt GEMMs of a 16,384-token chunk run 244 launches: `MT240x256x64` (34 launches, 22.5 ms), `MT256x256x64` (117 launches, 17.0 ms), `MT160x128x128` (43 launches, 2.6 ms), `MT256x256x32` (12 launches, 1.5 ms), `MT128x64x128` (24 launches, 0.9 ms) and `MT32x64x128` (12 launches, 0.7 ms). They are the BF16 projections of KDA, MLA, DSA and the MoE router; AITER's tuned BF16 table has no row for these shapes at prefill sizes and falls back to torch.
-
-In the 22 chunks of 1,054 to 2,322 tokens captured in the measured-phase run (1,722 tokens and 70.9 ms GPU-busy on average, graph replay), the two MoE GEMM stages take 21.6 ms (30.5%), the AITER custom all-reduce `cross_device_reduce_2stage` 13.9 ms (19.6%), hipBLASLt BF16 GEMMs 7.2 ms (10.2%), sparse MLA 4.5 ms (6.4%) and MQA logits 3.5 ms (4.9%). Chunks below 4,096 tokens keep AITER's down kernel.
-
-Prefill batches logged between the start of the measured phase and the last capture of the measured-phase run (594 TP0 batches, 2,679,997 new tokens, 67,152,896 cached tokens): chunks above 8,192 tokens are 20.0% of batches and 63.5% of new tokens; chunks of 2,561-8,192 tokens are 23.2% of batches and 22.8% of new tokens; chunks up to 2,560 tokens are 56.7% of batches and 13.8% of new tokens and all replay a CUDA graph.
-
-Raw artifacts of the EXTEND table are under `/data2/macui/glm53_fp8_stack/agentx_c16_prefill_mono` on `smci355-ccs-aus-m12-17` (`torch_profile_prefill`, captures `a1`-`a5` and `b1`-`b10`).
+Raw artifacts: `/data2/macui/glm53_fp8_stack/agentx_c16_prefill_mono` on `smci355-ccs-aus-m12-17`.
