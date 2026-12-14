@@ -226,6 +226,24 @@ _MHC_FUSED_BOUNDARY_MAX_TOKENS = 16
 # fp32 state faster from here on; on B200 the fused kernel wins up to 256 tokens.
 _KDA_FUSED_DECODE_MAX_BLOCKS_SM90 = 2048
 
+
+def _prepack_mhc_fn(model: nn.Module) -> None:
+    # Also reached through the NextN draft model, which is not a subclass.
+    from sglang.kernels.ops.layernorm.mhc import prepack_aiter_mhc_fn
+
+    packed = sum(
+        prepack_aiter_mhc_fn(fn)
+        for module in model.modules()
+        for fn in (
+            getattr(module, "hc_attn_fn", None),
+            getattr(module, "hc_ffn_fn", None),
+        )
+        if isinstance(fn, torch.Tensor)
+    )
+    if packed:
+        logger.info("Packed %d mHC pre weights for AITER BF16 GEMM", packed)
+
+
 # The fused input projection runs qkv_proj, f_a_proj and g_a_proj (with b_proj) as
 # one GEMM, so they switch to FP8 together.
 _KDA_FP8_INPUT_MODULES = frozenset({"qkv_proj", "f_a_proj", "g_a_proj"})
@@ -2435,6 +2453,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
             )
         if _use_aiter_gfx95 and isinstance(self, nn.Module):
             _dsa_qproj_to_bf16(self)
+        if isinstance(self, nn.Module):
+            _prepack_mhc_fn(self)
 
     def post_load_weights(self, is_nextn: bool = False, weight_names=None):
         if self.encoder_only:
@@ -2448,6 +2468,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
             _dsa_qproj_to_bf16(self)
         if not is_nextn:
             self._prepare_fused_decode_layers()
+        _prepack_mhc_fn(self)
 
     def _prepare_fused_decode_layers(self) -> None:
         if self.model is None:
