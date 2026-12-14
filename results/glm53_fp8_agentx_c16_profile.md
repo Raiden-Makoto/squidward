@@ -210,3 +210,22 @@ Faster per chunk at long context, no gain on AgentX. Ported as stack commit `227
 | Total tok/s per GPU | 28,502 | 28,402 |
 
 Raw artifacts: `/data2/macui/glm53_fp8_stack/agentx_c16_prefill_mono_rowsplit_m15`, `agentx_c16_e2e_mono_split_m15` and `agentx_c16_e2e_mono_m15` on `smci355-ccs-aus-m15-21`.
+
+### Packed BF16 mHC pre GEMM (mHC part of #48303) on block FP8
+
+The kernel is 30% faster, no gain on AgentX. Ported as stack commit `7d4d29f966` and reverted. The causal-conv tile of #48303 was not ported: against the current default tile it measures -3.7% at 6,144 channels x 16,384 tokens and +2.0% at 3,072 x 24,576.
+
+| 16,384-token prefill chunk, GPU-busy ms, m15-21 | FP32 weight | Packed BF16 weight |
+| --- | ---: | ---: |
+| `mhc_pre_gemm_sqrsum_kernel` (90 launches) | 14.3 | 10.0 |
+| Whole chunk, about 27K tokens of context | 390.0 | 386.0 |
+
+| AgentX concurrency 16, 3,600 s, m15-21, one run each | FP32 weight | Packed BF16 weight |
+| --- | ---: | ---: |
+| TTFT P90 (s) | 0.643 | 0.628 |
+| TTFT mean (s) | 0.304 | 0.297 |
+| P90 interactivity (tok/s/user) | 210.8 | 206.7 |
+| ITL P90 (ms) | 4.74 | 4.84 |
+| Total tok/s per GPU | 28,502 | 28,538 |
+
+Raw artifacts: `/data2/macui/glm53_fp8_stack/agentx_c16_prefill_mono_mhc_m15`, `agentx_c16_e2e_mono_mhc_m15` and `agentx_c16_e2e_mono_m15` on `smci355-ccs-aus-m15-21`.
