@@ -173,3 +173,20 @@ ms per prefill chunk at batch size 1, TP0 trace, eager, back-to-back captures of
 | Kernel launches | | 2,242 | | 2,484 | |
 
 Raw artifacts: `/data2/macui/glm53_fp8_stack/agentx_c16_prefill_mono` on `smci355-ccs-aus-m12-17`.
+
+## Tried and failed horribly
+
+Do not retry.
+
+### Unquantised quick all-reduce for prefill (`ROCM_QUICK_REDUCE_QUANTIZATION=FP`)
+
+Slower than RCCL in both modes. ms of all-reduce per 16,384-token prefill chunk (94 launches), same procedure as the EXTEND table.
+
+| All-reduce | Host | Short context | Long context |
+| --- | --- | ---: | ---: |
+| RCCL `ncclDevKernel_Generic_1` (current) | m12-17 | 120.3 | 118.9 |
+| Quick all-reduce, BF16 kernels (`ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16=0`) | m12-17 | 126.7 | 125.7 |
+| RCCL `ncclDevKernel_Generic_1` (current) | m15-21 | 119.4 | 120.6 |
+| Quick all-reduce, FP16 kernels (`ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16=1`) | m15-21 | 128.8 | 128.4 |
+
+Raw artifacts: `/data2/macui/glm53_fp8_stack/agentx_c16_prefill_mono_qrfp` on `smci355-ccs-aus-m12-17`; `agentx_c16_prefill_mono_m15` and `agentx_c16_prefill_mono_qrfp16_m15` on `smci355-ccs-aus-m15-21`.
