@@ -190,3 +190,23 @@ Slower than RCCL in both modes. ms of all-reduce per 16,384-token prefill chunk 
 | Quick all-reduce, FP16 kernels (`ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16=1`) | m15-21 | 128.8 | 128.4 |
 
 Raw artifacts: `/data2/macui/glm53_fp8_stack/agentx_c16_prefill_mono_qrfp` on `smci355-ccs-aus-m12-17`; `agentx_c16_prefill_mono_m15` and `agentx_c16_prefill_mono_qrfp16_m15` on `smci355-ccs-aus-m15-21`.
+
+### Prefill indexer row split across TP ranks (port of #43619, `SGLANG_DSA_INDEXER_ROW_SPLIT_MIN_ELEMS=134217728`)
+
+Faster per chunk at long context, no gain on AgentX. Ported as stack commit `2278e9f6b4` and reverted.
+
+| 16,384-token prefill chunk, GPU-busy ms, m15-21 | Split off | Split on |
+| --- | ---: | ---: |
+| about 36K tokens of context | 392.8 | 390.0 |
+| about 260K | 469.1 | 408.2 |
+| about 600K | 578.4 | 440.1 |
+
+| AgentX concurrency 16, 3,600 s, m15-21, one run each | Split off | Split on |
+| --- | ---: | ---: |
+| TTFT P90 (s) | 0.643 | 0.644 |
+| TTFT mean (s) | 0.304 | 0.330 |
+| P90 interactivity (tok/s/user) | 210.8 | 205.6 |
+| ITL P90 (ms) | 4.74 | 4.86 |
+| Total tok/s per GPU | 28,502 | 28,402 |
+
+Raw artifacts: `/data2/macui/glm53_fp8_stack/agentx_c16_prefill_mono_rowsplit_m15`, `agentx_c16_e2e_mono_split_m15` and `agentx_c16_e2e_mono_m15` on `smci355-ccs-aus-m15-21`.
