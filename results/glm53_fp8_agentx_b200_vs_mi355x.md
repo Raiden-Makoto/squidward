@@ -14,8 +14,6 @@
 | E2E latency mean (s) | 3.42 | 3.66 | 7.50 | **5.98** | 11.17 | **8.80** |
 | E2E latency p90 (s) | 7.89 | 8.45 | 17.68 | **14.42** | 25.92 | **20.68** |
 | Total tok/s, all GPUs | 114,679 | 113,640 | 214,196 | **227,496** | 260,831 | **286,988** |
-| Total tok/s per GPU | 14,335 | **28,410** | 26,775 | **56,874** | 32,604 | **71,747** |
 | Measured requests | 2,658 | 2,648 | 4,438 | **4,627** | 6,102 | **6,820** |
-| Client errors (empty response) | 2 | 2 | 1 | 1 | 1 | 1 |
 
 Raw artifacts: `/home/macui/glm53_fp8_b200_results_20261214` on `hungry-hippo-fin-03-5`; `/data2/macui/glm53_fp8_stack/agentx_c{16,32,48}_e2e_mono` on `smci355-ccs-aus-m12-17`.
