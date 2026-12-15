@@ -260,3 +260,19 @@ Spaces prefill batches out but does not move P90: a request that is decoding thr
 | Total tok/s per GPU | 28,502 | 28,533 |
 
 Raw artifacts: `/data2/macui/glm53_fp8_stack/agentx_c16_e2e_mono_pdi4_m15` and `agentx_c16_e2e_mono_m15` on `smci355-ccs-aus-m15-21`.
+
+### EAGLE post-verify CUDA graphs on ROCm (`SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH` and four verify glue switches)
+
+A graph replay launches the same kernels: the decode cycle on the GPU is unchanged and 5 to 6 of about 815 launches go away. Capturing on ROCm needed the three RCCL broadcasts of the verify result replaced by one AITER all-gather, since RCCL does not capture in a HIP graph. Code reverted.
+
+| Decode cycle on the GPU (draft start to next draft start), median, profiler on | Switches off, m12-17 (ms) | Switches on, m15-21 (ms) | Launches off | Launches on |
+| --- | ---: | ---: | ---: | ---: |
+| 1 request | 8.69 | 8.74 | 1,187 | 1,182 |
+| 4 requests | 11.64 | 11.72 | 776 | 770 |
+| 6 requests | 13.67 | 13.69 | 820 | 814 |
+| 8 requests | 15.35 | 15.36 | 820 | 814 |
+| 10 requests | 16.92 | 16.88 | 813 | 807 |
+
+Switches on: `SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH`, `SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST`, `SGLANG_OPT_SPEC_RELAY_IN_PLACE`, `SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS`, `SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH`; the graphs were captured on all four ranks for 1 to 14 requests.
+
+Raw artifacts: `/data2/macui/glm53_fp8_stack/agentx_c16_profile_mono_glue2_m15` and `agentx_c16_profile_mono_glue_m15` (first attempt, failed at capture) on `smci355-ccs-aus-m15-21`; `agentx_c16_profile_mono` on `smci355-ccs-aus-m12-17`.
