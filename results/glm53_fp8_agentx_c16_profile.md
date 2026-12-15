@@ -192,7 +192,7 @@ One 3,600 s run per point, MTP 5 steps with 6 draft tokens, FP8 E4M3 KV, simulat
 | Total tok/s, all GPUs | 114,679 | 113,640 | 214,196 | 227,496 | 260,831 | 286,988 |
 | Total tok/s per GPU | 14,335 | 28,410 | 26,775 | 56,874 | 32,604 | 71,747 |
 | Measured requests | 2,658 | 2,648 | 4,438 | 4,627 | 6,102 | 6,820 |
-| Client errors | 2 | 0 | 1 | 0 | 1 | 0 |
+| Client errors (empty response) | 2 | 2 | 1 | 1 | 1 | 1 |
 
 Raw artifacts: `/home/macui/glm53_fp8_b200_results_20261214` (shared) and `/mnt/local_disk/home/macui/glm53_fp8_b200` on `hungry-hippo-fin-03-5`; `/data2/macui/glm53_fp8_stack/agentx_c{16,32,48}_e2e_mono` on `smci355-ccs-aus-m12-17`.
 
