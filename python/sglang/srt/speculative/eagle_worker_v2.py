@@ -1863,10 +1863,14 @@ class EAGLEWorkerV2(BaseSpecWorker):
     def _init_post_verify_graphs(self) -> None:
         # A key is captured at its first rounds, which attention-DP ranks do not reach
         # together, and a capture may end in a collective over the TP group.
-        if not _is_cuda or self.topk != 1 or get_parallel().attn_dp_enabled:
+        if (
+            not (_is_cuda or _is_hip)
+            or self.topk != 1
+            or get_parallel().attn_dp_enabled
+        ):
             logger.warning(
-                "The EAGLE post-verify graphs are disabled: they need CUDA, a chain "
-                "draft (topk 1) and no DP attention"
+                "The EAGLE post-verify graphs are disabled: they need CUDA or ROCm, a "
+                "chain draft (topk 1) and no DP attention"
             )
             return
         # one stream of forced acceptance lengths, from which the post-verify
