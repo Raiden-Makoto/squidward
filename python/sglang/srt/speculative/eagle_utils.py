@@ -949,7 +949,6 @@ def _tree_accept(
         init=not fused_verify,
     )
 
-    packed_accept_index = accept_index
     # Sample tokens
     target_predict = None
     accept_lens = None
@@ -996,14 +995,9 @@ def _tree_accept(
                 else get_parallel().tp_group
             )
             if tp_group.world_size > 1:
-                if verify_out is not None and accept_index is not packed_accept_index:
-                    # an injected acceptance returns its own accept index: sync it
-                    # with the packed result
-                    packed_accept_index.copy_(accept_index)
-                    accept_index = packed_accept_index
-                _sync_verify_result(
-                    tp_group, predict, accept_index, num_correct_drafts, verify_out
-                )
+                tp_group.broadcast(predict, src=0)
+                tp_group.broadcast(accept_index, src=0)
+                tp_group.broadcast(num_correct_drafts, src=0)
     elif vocab_shard is not None:
         # temperature-only rows: a Gumbel-max target sample per row, then the greedy
         # check against it (exact for a topk-1 chain, whose drafts are deterministic)
@@ -1075,9 +1069,12 @@ def _tree_accept(
             else get_parallel().tp_group
         )
         if tp_group.world_size > 1:
-            _sync_verify_result(
-                tp_group, predict, accept_index, num_correct_drafts, verify_out
-            )
+            if verify_out is not None:
+                tp_group.broadcast(verify_out, src=0)
+            else:
+                tp_group.broadcast(predict, src=0)
+                tp_group.broadcast(accept_index, src=0)
+                tp_group.broadcast(num_correct_drafts, src=0)
     else:
         # A sampled draft tree: recursive rejection sampling over each node's children.
         tree_rejection = (
@@ -1189,9 +1186,12 @@ def _tree_accept(
             else get_parallel().tp_group
         )
         if tp_group.world_size > 1:
-            _sync_verify_result(
-                tp_group, predict, accept_index, num_correct_drafts, verify_out
-            )
+            if verify_out is not None:
+                tp_group.broadcast(verify_out, src=0)
+            else:
+                tp_group.broadcast(predict, src=0)
+                tp_group.broadcast(accept_index, src=0)
+                tp_group.broadcast(num_correct_drafts, src=0)
 
     if SIMULATE_ACC_LEN > 0 and accept_lens is None:
         # Do simulation. The helper builds (and returns) a replacement
@@ -1360,44 +1360,6 @@ def _chain_accept(
     )
 
 
-def _aiter_gather_takes(tp_group, packed: torch.Tensor) -> bool:
-    """Whether aiter's custom all-gather (ROCm) takes this packed verify result."""
-    return bool(
-        _is_hip
-        and envs.SGLANG_USE_AITER_AG.get()
-        and tp_group._has_aiter_custom_all_gather()
-        and packed.is_contiguous()
-        and tp_group.ca_comm.should_custom_ag(packed)
-    )
-
-
-def _sync_verify_result(
-    tp_group,
-    predict: torch.Tensor,
-    accept_index: torch.Tensor,
-    num_correct_drafts: torch.Tensor,
-    verify_out: Optional[torch.Tensor],
-) -> None:
-    """Every TP rank takes rank 0's verify result. A packed result is one collective:
-    on ROCm aiter's all-gather (a gather copies bits; it replays in a HIP graph, which
-    RCCL's broadcast does not), then rank 0's part; otherwise one broadcast."""
-    if verify_out is None:
-        tp_group.broadcast(predict, src=0)
-        tp_group.broadcast(accept_index, src=0)
-        tp_group.broadcast(num_correct_drafts, src=0)
-        return
-    if not _aiter_gather_takes(tp_group, verify_out):
-        tp_group.broadcast(verify_out, src=0)
-        return
-    n = verify_out.numel()
-    gathered = verify_out.new_empty((tp_group.world_size * n,))
-    # aiter's custom all-gather takes float dtypes only
-    tp_group.all_gather_into_tensor(
-        gathered.view(torch.float32), verify_out.view(torch.float32)
-    )
-    verify_out.copy_(gathered[:n])
-
-
 def _verify_outputs(
     *, rows: int, bs: int, depth: int, device, packed: bool, init: bool = True
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
@@ -1414,15 +1376,13 @@ def _verify_outputs(
             accept_index = torch.full((bs, depth), -1, dtype=torch.int32, device=device)
         num_correct_drafts = torch.empty((bs,), dtype=torch.int32, device=device)
         return predict, accept_index, num_correct_drafts, None
-    used = rows + bs * depth + bs
-    # whole 16 B units, as aiter's custom all-gather takes (_sync_verify_result)
-    out = torch.empty((-(-used // 4) * 4,), dtype=torch.int32, device=device)
+    out = torch.empty((rows + bs * depth + bs,), dtype=torch.int32, device=device)
     predict = out[:rows]
     accept_index = out[rows : rows + bs * depth].view(bs, depth)
     if init:
         predict.zero_()
         accept_index.fill_(-1)
-    return predict, accept_index, out[rows + bs * depth : used], out
+    return predict, accept_index, out[rows + bs * depth :], out
 
 
 def eagle_prepare_for_decode(batch: ScheduleBatch):
