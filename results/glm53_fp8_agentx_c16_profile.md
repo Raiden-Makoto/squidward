@@ -245,3 +245,18 @@ hipBLASLt's default pick is within 5% of the best tuned kernel at the tuned size
 The KDA output projection `[M, 2048] x [4096, 2048]` and the query projection `[M, 1536] x [4096, 1536]` change by -5.9% to +13.9% and -4.3% to +12.3% over the same sizes.
 
 Raw artifacts: `/data2/macui/glm53_fp8_stack/bf16_gemm_tune_m15` on `smci355-ccs-aus-m15-21`.
+
+### Prefill-decode interval (`--prefill-decode-interval 4`)
+
+Spaces prefill batches out but does not move P90: a request that is decoding through a burst of arrivals still waits behind every prefill in it. The run with interval 8 was stopped after this result.
+
+| AgentX concurrency 16, 3,600 s, m15-21, one run each | Interval 0 | Interval 4 |
+| --- | ---: | ---: |
+| P90 interactivity (tok/s/user) | 210.8 | 207.7 |
+| ITL P90 (ms) | 4.74 | 4.82 |
+| TTFT P90 (s) | 0.643 | 0.650 |
+| Decode time lost behind prefill, all requests | 11.2% | 11.6% |
+| Decode time lost behind prefill, P90 request | 25% | 24% |
+| Total tok/s per GPU | 28,502 | 28,533 |
+
+Raw artifacts: `/data2/macui/glm53_fp8_stack/agentx_c16_e2e_mono_pdi4_m15` and `agentx_c16_e2e_mono_m15` on `smci355-ccs-aus-m15-21`.
