@@ -1,7 +1,7 @@
 # GLM-5.3-Flash FP8 AgentX — B200 (TP8) and MI355X (TP4), c16 / c32 / c48
 
 - B200: 8 GPUs, TP8, `lmsysorg/sglang:v1.0.0-cu130`, InferenceX `b200-fp8-mtp` recipe.
-- MI355X: 4 GPUs, TP4, integration stack with the monokernel (sgl-amd-mono#329). c16: stack `eb30d469af` with #329's launch sort; c32 and c48: stack `173ef35828`, before the sort.
+- MI355X: 4 GPUs, TP4, integration stack with the monokernel (sgl-amd-mono#329). c16: stack `c99825f0d3` with #329's launch sort; c32 and c48: stack `173ef35828`, before the sort.
 - Both: MTP5, FP8 KV, acceptance length 3.6, one 3,600 s run per point. Bold = MI355X ahead.
 
 | Metric | B200 c16 | MI355X c16 | B200 c32 | MI355X c32 | B200 c48 | MI355X c48 |
