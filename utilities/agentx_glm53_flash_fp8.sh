@@ -102,6 +102,8 @@ recipe_server_cmd() {
 
 # Lines of server.log worth counting in every run: they show which paths are active.
 ACTIVATION_LINES=(
+    "Set DSA backends for fp8_e4m3 KV Cache: prefill=triton, decode=triton"
+    "DSA q_a / q_b projections: FP8 block-128 -> bf16"
     "monokernel glm53_flash_hip on gfx950 runs target_verify"
     "experts run on the launch's sort"
     "EAGLE verify: argmax on the LM head's vocab shards"
