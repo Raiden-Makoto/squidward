@@ -40,8 +40,14 @@ class TestMoeGateUpGfx950(CustomTestCase):
         from aiter.ops.shuffle import shuffle_weight
 
         from sglang.kernels.ops.moe import gate_up_gfx950 as M
+        from sglang.kernels.ops.moe.moe_sorting_small import (
+            apply_aiter_small_moe_sort_patch,
+        )
         from sglang.srt.utils.aiter_tuned_tables import install_aiter_tuned_tables
 
+        # as the aiter MoE runner sets aiter up: SGLang's sort for small batches (its sorted-id buffer is
+        # shorter than aiter's own) and the in-tree tuned rows
+        apply_aiter_small_moe_sort_patch()
         install_aiter_tuned_tables()
         if not M.install():
             raise unittest.SkipTest("needs ROCm >= 7.2, hipcc and aiter's CK MoE")
@@ -101,7 +107,9 @@ class TestMoeGateUpGfx950(CustomTestCase):
     def test_matches_aiter(self):
         # 10.0 is the checkpoint's clamp and the one aiter's tuned rows carry; 1.0 binds on most columns of this
         # random input; None is no clamp. Without the tuned rows aiter sorts into 16-row blocks only at small batches.
-        cases = [(10.0, r) for r in (self.M.MIN_ROWS, 7, 18, 33, 48, self.M.MAX_ROWS)]
+        cases = [
+            (10.0, r) for r in (self.M.MIN_ROWS, 7, 12, 18, 30, 33, 48, self.M.MAX_ROWS)
+        ]
         cases += [(1.0, self.M.MIN_ROWS), (1.0, 18), (None, 18)]
         for limit, rows in cases:
             with self.subTest(limit=limit, rows=rows):

@@ -162,7 +162,10 @@ def gate_up_supported(
         or sorted_token_ids.dtype != i32
         or sorted_expert_ids.dtype != i32
         or num_valid_ids.dtype != i32
-        or sorted_token_ids.numel() < sorted_expert_ids.numel() * BLOCK_M
+        # The kernel, like aiter's, reads sorted ids only inside the valid blocks (num_valid_ids[0] rows, a
+        # multiple of the block), so the buffer need not hold a full block per entry of sorted_expert_ids:
+        # SGLang's small-batch sort allocates it a few rows short of that.
+        or sorted_token_ids.numel() < rows * SLOTS
     ):
         return False
     return all(
