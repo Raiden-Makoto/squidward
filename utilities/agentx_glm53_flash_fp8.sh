@@ -20,11 +20,15 @@
 #   --server-arg "<args>"  appended to the server command (repeatable)
 #   --env K=V              exported before launch (repeatable)
 #   --expect "<regex>=<n>" server.log must hold exactly n lines matching regex (repeatable)
+#   --profile              capture torch-profiler decode traces (3 steps each) from +300 s to
+#                          +900 s of the measured phase into <run>/torch_profile, then stop.
+#                          A profile run produces traces, not an end-to-end result.
 #   --dry-run              preflight, print the run record, launch nothing
 #
 # Detached, from the host:
 #   docker exec -d <container> bash <checkout>/utilities/agentx_glm53_flash_fp8.sh --name <run> --conc 16 ...
-#   then follow <out-root>/<run>/run.log; it ends with AGENTX-OK or AGENTX-INVALID.
+#   then follow <out-root>/<run>/run.log; it ends with AGENTX-OK, AGENTX-PROFILE-OK or
+#   AGENTX-INVALID.
 #
 # The client, corpus and result schema are InferenceX's (benchmarks/benchmark_lib.sh,
 # scenario inferencex-agentx-mvp), from the checkout at $IX pinned to IX_REV.
@@ -43,6 +47,9 @@ MEM_FRACTION_STATIC=0.85
 CHUNKED_PREFILL_SIZE=16384
 MAMBA_FULL_MEMORY_RATIO=0.5
 PORT_BASE=28900
+PROFILE_KEY=agentx-profile   # admin key the server takes for /start_profile in --profile runs
+PROFILE_START=300            # seconds into the measured phase
+PROFILE_END=900
 
 recipe_env() {
     export SGLANG_SIMULATE_ACC_LEN="$GOLDEN_AL"
@@ -91,6 +98,7 @@ recipe_server_cmd() {
         --enable-metrics
     )
     [ -n "$MONO" ] && SERVER_CMD+=(--enable-amd-monokernel)
+    [ "$PROFILE" = 1 ] && SERVER_CMD+=(--admin-api-key "$PROFILE_KEY")
     local extra
     for extra in "${SERVER_ARGS[@]:-}"; do
         [ -n "$extra" ] || continue
@@ -115,10 +123,10 @@ ACTIVATION_LINES=(
 # ---- arguments -------------------------------------------------------------------
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 NAME=""; CONC=""; MONO=""; SRC=""; GPUS="0,1,2,3"; DURATION=3600
-OUT_ROOT="/data2/macui/glm53_fp8_stack"; DRY_RUN=0
+OUT_ROOT="/data2/macui/glm53_fp8_stack"; DRY_RUN=0; PROFILE=0
 declare -a SERVER_ARGS=() EXTRA_ENV=() EXPECT=()
 
-usage() { sed -n '2,31p' "$0"; exit 1; }
+usage() { sed -n '2,34p' "$0"; exit 1; }
 while [[ $# -gt 0 ]]; do
     case $1 in
         --name)       NAME="$2"; shift 2 ;;
@@ -131,6 +139,7 @@ while [[ $# -gt 0 ]]; do
         --server-arg) SERVER_ARGS+=("$2"); shift 2 ;;
         --env)        EXTRA_ENV+=("$2"); shift 2 ;;
         --expect)     EXPECT+=("$2"); shift 2 ;;
+        --profile)    PROFILE=1; shift ;;
         --dry-run)    DRY_RUN=1; shift ;;
         -h|--help)    usage ;;
         *) echo "unknown option: $1" >&2; usage ;;
@@ -200,6 +209,7 @@ recipe_server_cmd
 run_info() {
     echo "run: $NAME   $(date -u +%Y-%m-%dT%H:%M:%SZ)   host $(hostname)"
     echo "workload: InferenceX AgentX (scenario inferencex-agentx-mvp), concurrency $CONC, measured phase $DURATION s, InferenceX $IX_REV"
+    [ "$PROFILE" = 1 ] && echo "mode: profile (decode traces from +${PROFILE_START} s to +${PROFILE_END} s of the measured phase, then stop)"
     echo "hardware: MI355X (gfx950), GPUs $GPUS, TP$TP"
     echo "image: $IMAGE"
     echo "model: $MODEL_ID  $MODEL_PATH"
@@ -225,7 +235,9 @@ printf '%q ' "${SERVER_CMD[@]}" > "$RUN_DIR/sglang_command.txt"; echo >> "$RUN_D
 SERVER_LOG="$RUN_DIR/server.log"
 SERVER_PID=""
 HEARTBEAT_PID=""
+CLIENT_PID=""
 STOPPED=0
+PROBLEMS=()
 
 descendants() { local p; for p in $(pgrep -P "$1" 2>/dev/null); do descendants "$p"; echo "$p"; done; }
 log_count() { grep -a -c -E "$1" "$SERVER_LOG" 2>/dev/null || true; }
@@ -239,10 +251,59 @@ stop_heartbeat() {
     HEARTBEAT_PID=""
 }
 
+kill_tree() {  # <pid>: the process and everything under it
+    local pids i
+    pids="$(descendants "$1") $1"
+    # shellcheck disable=SC2086
+    kill -TERM $pids 2>/dev/null
+    for i in $(seq 1 15); do
+        # shellcheck disable=SC2086
+        kill -0 $pids 2>/dev/null || return 0
+        sleep 2
+    done
+    # shellcheck disable=SC2086
+    kill -9 $pids 2>/dev/null
+}
+
+profile_capture() {  # decode traces while the client runs; returns when the window is over
+    local bl="$RUN_DIR/benchmark.log" traces="$RUN_DIR/torch_profile"
+    local t_phase=0 t sent=0 bad=0 n_start n_done code i
+    mkdir -p "$traces"
+    while kill -0 "$CLIENT_PID" 2>/dev/null; do
+        t=$(date +%s)
+        if [ "$t_phase" = 0 ]; then
+            if grep -a -q "Phase profiling (profiling) started" "$bl" 2>/dev/null; then
+                t_phase=$t
+                echo "$(now) measured phase started; decode captures from +${PROFILE_START} s to +${PROFILE_END} s"
+            fi
+            sleep 3; continue
+        fi
+        [ $((t - t_phase)) -lt "$PROFILE_START" ] && { sleep 2; continue; }
+        [ $((t - t_phase)) -ge "$PROFILE_END" ] && break
+        n_start=$(log_count 'Profiling starts'); n_done=$(log_count 'Profiling done')
+        [ "$n_start" = "$n_done" ] || { sleep 0.3; continue; }
+        sent=$((sent + 1))
+        code=$(curl -s -m 20 -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/start_profile" \
+            -H 'Content-Type: application/json' -H "Authorization: Bearer $PROFILE_KEY" \
+            -d "{\"output_dir\": \"$traces\", \"activities\": [\"CPU\", \"GPU\"], \"profile_prefix\": \"r$sent\", \"num_steps\": 3, \"with_stack\": false, \"record_shapes\": false}")
+        if [ "$code" != 200 ]; then
+            bad=$((bad + 1))
+            echo "$(now) capture $sent rejected, http $code"
+            [ "$bad" -ge 5 ] && { PROBLEMS+=("5 profile captures rejected"); break; }
+            sleep 2; continue
+        fi
+        # one "Profiling done" line per TP rank
+        for i in $(seq 1 240); do [ "$(log_count 'Profiling done')" -ge $((n_done + TP)) ] && break; sleep 0.25; done
+    done
+    [ "$t_phase" != 0 ] || PROBLEMS+=("client exited before the measured phase")
+    echo "$(now) profile window over: $sent captures sent, $bad rejected, $(ls "$traces" | grep -c 'TP-0') rank-0 traces, $(du -sh "$traces" | cut -f1)"
+}
+
 stop_server() {  # stops only the server this run started, then waits for its memory
     [ "$STOPPED" = 0 ] || return 0
     STOPPED=1
     stop_heartbeat
+    [ -n "$CLIENT_PID" ] && kill_tree "$CLIENT_PID"
     if [ -n "$SERVER_PID" ]; then
         local pids i
         pids="$(descendants "$SERVER_PID") $SERVER_PID"
@@ -321,15 +382,24 @@ HEARTBEAT_PID=$!
 build_replay_cmd "$RUN_DIR" || fail "could not build the AgentX client command"
 REPLAY_CMD+=" --server-metrics http://localhost:$PORT/metrics"
 echo "$(now) AgentX client starting"
-run_agentic_replay_and_write_outputs "$RUN_DIR" > "$RUN_DIR/client.log" 2>&1
-CLIENT_RC=$?
-set +e +x
-stop_heartbeat
-echo "$(now) AgentX client finished, exit $CLIENT_RC"
+if [ "$PROFILE" = 1 ]; then
+    run_agentic_replay_and_write_outputs "$RUN_DIR" > "$RUN_DIR/client.log" 2>&1 &
+    CLIENT_PID=$!
+    profile_capture
+    kill_tree "$CLIENT_PID"; CLIENT_PID=""
+    CLIENT_RC=0
+    stop_heartbeat
+    echo "$(now) AgentX client stopped after the profile window"
+else
+    run_agentic_replay_and_write_outputs "$RUN_DIR" > "$RUN_DIR/client.log" 2>&1
+    CLIENT_RC=$?
+    set +e +x
+    stop_heartbeat
+    echo "$(now) AgentX client finished, exit $CLIENT_RC"
+fi
 
 # ---- summary (read before the server is stopped: teardown logs its own exceptions) --
 EXCEPTIONS=$(log_count 'Scheduler hit an exception')
-PROBLEMS=()
 [ "$CLIENT_RC" = 0 ] || PROBLEMS+=("client exit $CLIENT_RC")
 [ "$EXCEPTIONS" = 0 ] || PROBLEMS+=("$EXCEPTIONS scheduler exceptions")
 {
@@ -337,6 +407,9 @@ PROBLEMS=()
     echo "requests: 200 OK $(requests_ok), other status $(requests_other), scheduler exceptions $EXCEPTIONS"
     echo "decode lines $(log_count 'Decode batch'), prefill lines $(log_count 'Prefill batch'), mean accept length $(grep -a 'Decode batch' "$SERVER_LOG" | grep -o 'accept len: [0-9.]*' | awk '{s += $3; n++} END {if (n) printf "%.2f", s / n}')"
     for line in "${ACTIVATION_LINES[@]}"; do echo "activation: $(log_count "$line") lines of: $line"; done
+    if [ "$PROFILE" = 1 ]; then
+        echo "profile: $(ls "$RUN_DIR/torch_profile" 2>/dev/null | grep -c 'trace.json') trace files in $RUN_DIR/torch_profile"
+    else
     python3 - "$RUN_DIR/$RESULT_FILENAME.json" <<'EOF'
 import json, sys
 try:
@@ -351,8 +424,13 @@ print(f"result: P90 interactivity {lat['intvty']['p90']:.1f} | P50 interactivity
       f"TTFT mean {lat['ttft']['mean']:.3f} s | TTFT p90 {lat['ttft']['p90']:.2f} s | "
       f"per-GPU {tput:,.0f} tok/s | profiled requests {blob['num_requests_successful']:,} of {blob['num_requests_total']:,}")
 EOF
+    fi
 } | tee "$RUN_DIR/summary.txt"
-grep -q '^result: P90' "$RUN_DIR/summary.txt" || PROBLEMS+=("no result JSON")
+if [ "$PROFILE" = 1 ]; then
+    grep -q '^profile: [1-9]' "$RUN_DIR/summary.txt" || PROBLEMS+=("no profile traces")
+else
+    grep -q '^result: P90' "$RUN_DIR/summary.txt" || PROBLEMS+=("no result JSON")
+fi
 for kv in "${EXPECT[@]:-}"; do
     [ -n "$kv" ] || continue
     regex="${kv%=*}"; want="${kv##*=}"; got=$(log_count "$regex")
@@ -362,7 +440,7 @@ done
 
 stop_server
 if [ ${#PROBLEMS[@]} -eq 0 ]; then
-    echo "AGENTX-OK $(now)" | tee -a "$RUN_DIR/summary.txt"
+    if [ "$PROFILE" = 1 ]; then echo "AGENTX-PROFILE-OK $(now)"; else echo "AGENTX-OK $(now)"; fi | tee -a "$RUN_DIR/summary.txt"
 else
     echo "AGENTX-INVALID: $(IFS=';'; echo "${PROBLEMS[*]}")" | tee -a "$RUN_DIR/summary.txt"
     exit 1
