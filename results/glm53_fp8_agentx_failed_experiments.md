@@ -100,3 +100,19 @@ A graph replay launches the same kernels: the decode cycle on the GPU is unchang
 Switches on: `SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH`, `SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST`, `SGLANG_OPT_SPEC_RELAY_IN_PLACE`, `SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS`, `SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH`; the graphs were captured on all four ranks for 1 to 14 requests.
 
 Raw artifacts: `/data2/macui/glm53_fp8_stack/agentx_c16_profile_mono_glue2_m15` and `agentx_c16_profile_mono_glue_m15` (first attempt, failed at capture) on `smci355-ccs-aus-m15-21`; `agentx_c16_profile_mono` on `smci355-ccs-aus-m12-17`.
+
+## Work-balanced split of the verify index step across GPUs (by context length instead of request count)
+
+Not built: the busiest GPU is set by the single longest request, which no assignment of whole requests can split. A best possible order of the batch removes 4 to 10 us of waiting per DSA layer, 0.04 to 0.10 ms per decode step.
+
+| Requests in the verify step | Busiest GPU's context above the per-GPU mean, today (K tokens) | With the best possible order (K tokens) | Longest request alone (K tokens) | Wait removed per DSA layer (us) | Per decode step, 11 DSA layers (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 5 | 322.0 | 211.5 | 193.2 | 5.5 | 0.06 |
+| 6 | 376.9 | 293.2 | 223.7 | 4.2 | 0.05 |
+| 7 | 356.6 | 236.2 | 231.6 | 6.0 | 0.07 |
+| 8 | 350.3 | 272.9 | 218.7 | 3.9 | 0.04 |
+| 9 | 522.7 | 333.1 | 214.0 | 9.5 | 0.10 |
+
+Contexts are a replay of the concurrency 16 run's request records (prompt plus tokens generated so far, requests in the order they started decoding, blocks of `ceil(N / 4)` requests a GPU as the split makes them). Microseconds use 0.05 us per 1,000 tokens: in the profile the last GPU reaches the index gather 15.6 us (7 requests) and 19.5 us (8 requests) after the GPUs' mean, and the gather itself takes 6.5 us.
+
+Raw artifacts: `/data2/macui/glm53_fp8_stack/agentx_c16_e2e_mono` (request records) and `agentx_c16_profile_mono` (traces of all four ranks) on `smci355-ccs-aus-m12-17`.
