@@ -39,9 +39,9 @@ import triton.language as tl
 
 from sglang.kernels.arch import current_arch
 
-# Measured on GB300 = 8, SM107 (VR200) = 16 (K=V=128); any BV keeps the fold
-# bit-identical, re-tune freely.
-KDA_FOLD_BLOCK_V = 8
+# Measured on GB300 = 8, SM107 (VR200) = 16, MI355X = 32 (K=V=128); any BV keeps
+# the fold bit-identical, re-tune freely.
+KDA_FOLD_BLOCK_V = 32 if torch.version.hip else 8
 KDA_FOLD_BLOCK_V_SM107 = 16
 
 
