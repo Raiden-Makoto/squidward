@@ -1215,13 +1215,8 @@ def _tree_accept(
                     "on ROCm."
                 )
 
-            # Use target argmax as the synthetic bonus for non-greedy requests. A
-            # greedy verify on vocab shards already holds it.
-            if (
-                target_predict is None
-                or sparse_bonus_argmax
-                or (vocab_shard is not None and not greedy)
-            ):
+            # Use target argmax as the synthetic bonus for non-greedy requests.
+            if target_predict is None or sparse_bonus_argmax or vocab_shard is not None:
                 bonus_predict = None
                 if vocab_shard is not None:
                     bonus_predict = _sharded_tokens(
