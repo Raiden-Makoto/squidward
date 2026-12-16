@@ -116,3 +116,19 @@ Not built: the busiest GPU is set by the single longest request, which no assign
 Contexts are a replay of the concurrency 16 run's request records (prompt plus tokens generated so far, requests in the order they started decoding, blocks of `ceil(N / 4)` requests a GPU as the split makes them). Microseconds use 0.05 us per 1,000 tokens: in the profile the last GPU reaches the index gather 15.6 us (7 requests) and 19.5 us (8 requests) after the GPUs' mean, and the gather itself takes 6.5 us.
 
 Raw artifacts: `/data2/macui/glm53_fp8_stack/agentx_c16_e2e_mono` (request records) and `agentx_c16_profile_mono` (traces of all four ranks) on `smci355-ccs-aus-m12-17`.
+
+## Whole bundle of #52766 (fewer launches per EAGLE step on ROCm) instead of the verify argmax alone
+
+No gain over the per-GPU verify argmax alone. The bundle removes 24 launches per decode cycle, but the cycle is not shorter for it, and its key exchange through RCCL makes the verify tail slower than the argmax alone. Its draft sampling and draft-probability pieces only run with rejection sampling on, so they are inactive at the benchmark's simulated acceptance. Ported and reverted; the argmax alone stays on the stack.
+
+| Requests in the decode cycle | GPU cycle, stack with the launch sort (ms) | Verify argmax alone (ms) | Whole bundle (ms) | Launches per cycle: before | Argmax alone | Whole bundle | Verify tail: before (us) | Argmax alone (us) | Whole bundle (us) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 11.48 | 11.53 | 11.64 | 734 | 733 | 710 | 299.9 | 239.3 | 248.8 |
+| 6 | 13.22 | 13.08 | 13.13 | 736 | 735 | 712 | 323.4 | 239.5 | 248.2 |
+| 8 | 15.14 | 15.00 | 15.06 | 736 | 735 | 712 | 348.9 | 241.0 | 249.0 |
+| 10 | 16.61 | 16.41 | 16.49 | 729 | 728 | 705 | 376.8 | 245.1 | 255.7 |
+| 12 | 17.63 | 17.50 | 17.51 | 732 | 731 | 708 | 402.7 | 243.9 | 257.0 |
+
+GPU cycle is the median time from one draft's start to the next one's; the verify tail runs from the end of the last MoE GEMM to the verify commit kernel. One concurrency 16 profile run per column, monokernel on (sgl-amd-mono#329 with the launch sort), acceptance length 3.6.
+
+Raw artifacts on `smci355-ccs-aus-m15-21` under `/data2/macui/glm53_fp8_stack`: `agentx_c16_profile_mono_sort_m15` (before), `agentx_c16_profile_mono_shard2_m15` (argmax alone), `agentx_c16_profile_bundle_1216_m15` (whole bundle).
