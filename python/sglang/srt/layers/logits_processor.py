@@ -659,6 +659,11 @@ class LogitsProcessor(nn.Module):
         # full-vocabulary gather even when the runtime master switch is on.
         self.sharded_verify = False
         self._sharded_verify_temperature_keys = False
+        # Set by a worker whose target verify commits the argmax of every row
+        # whatever the batch samples (an EAGLE chain on ROCm without rejection
+        # sampling): every target verify keeps its logits as vocab shards, in one
+        # graph format, and the consumer gathers them when it needs the full logits.
+        self.sharded_verify_always = False
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
         )
@@ -719,6 +724,15 @@ class LogitsProcessor(nn.Module):
         self.sharded_verify = self._sharded_verify_eligible
         self._sharded_verify_temperature_keys = temperature_keys
 
+    def enable_sharded_verify_always(self) -> bool:
+        """Keep every target verify's logits as vocab shards (see
+        ``sharded_verify_always``). Returns whether the LM head's layout allows it;
+        every TP rank decides the same."""
+        self.sharded_verify_always = (
+            self._vocab_shards_eligible and self.final_logit_softcapping is None
+        )
+        return self.sharded_verify_always
+
     def enable_sharded_draft_topk(self) -> bool:
         """Opt in a draft whose decode steps read ``next_token_logits_vocab_shard``
         (see ``kernels/ops/speculative/draft_topk.py``). Returns whether the LM
@@ -753,6 +767,8 @@ class LogitsProcessor(nn.Module):
         ) and spec_allows_vocab_shards(get_spec())
 
     def _batch_vocab_shards(self, forward_batch: ForwardBatch) -> bool:
+        if self.sharded_verify_always:
+            return forward_batch.forward_mode.is_target_verify()
         if not self.sharded_verify:
             return False
         from sglang.srt.model_executor.runner_utils.capture_mode import (
@@ -974,7 +990,7 @@ class LogitsProcessor(nn.Module):
     ):
         """The VocabShard a target verify keeps its logits in, or None for the gather."""
         if not (
-            self.sharded_verify
+            (self.sharded_verify or self.sharded_verify_always)
             and logits_metadata.verify_vocab_shards
             and not self.defer_verify_gather
             and logits_metadata.forward_mode.is_target_verify()
