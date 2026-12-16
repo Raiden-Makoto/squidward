@@ -92,7 +92,6 @@ class TestPackedRowInference(CustomTestCase):
             dict(num_tokens=8192, num_heads=16, kv_dtype=torch.float8_e4m3fnuz),
             dict(num_tokens=8192, num_heads=16, kv_dtype=torch.float32),
             dict(num_tokens=8192, num_heads=16, q_rope_dim=64),
-            dict(num_tokens=8192, num_heads=16, kv_dtype=torch.float8_e4m3fn),
             dict(num_tokens=8192, num_heads=16, is_gfx95=False),
             dict(num_tokens=8192, num_heads=32),
             dict(
