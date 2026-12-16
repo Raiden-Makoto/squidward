@@ -169,7 +169,7 @@ checkout_state() {  # <dir> -> "<branch|HEAD> <sha10> dirty=<n>"
 gpu_used_max_mib() {
     rocm-smi --showmeminfo vram --csv 2>/dev/null | awk -F, '/^card/ { if ($3 > m) m = $3 } END { printf "%d\n", m / 1048576 }'
 }
-servers_running() { pgrep -f "sglang.launch_server" 2>/dev/null | wc -l; }
+servers_running() { pgrep -f -- "-m sglang\.launch_server" 2>/dev/null | wc -l; }
 
 for tool in rocm-smi fuser python3 git curl; do command -v "$tool" >/dev/null 2>&1 || die "'$tool' is not on PATH (run this inside the serving container)"; done
 for path in "$PWD" "$SRC" "$MONO"; do case "$path" in /data2|/data2/*) die "active source or working directory under /data2: $path" ;; esac; done
