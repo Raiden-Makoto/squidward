@@ -131,6 +131,12 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
             prefix=prefix,
         )
 
+    def post_load_weights(self, is_nextn=True, weight_names=None):
+        super().post_load_weights(is_nextn=True, weight_names=weight_names)
+        self._refresh_fp8_lm_head()
+        if _use_aiter_gfx95:
+            _dsa_qproj_to_bf16(self)
+
     def load_weights(self, weights):
         if not hasattr(self, "fuse_qkv_a_proj"):
             self.fuse_qkv_a_proj = getattr(self.config, "q_lora_rank", None) is not None
@@ -152,10 +158,6 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
             self._refresh_fp8_lm_head()
         return result
 
-    def post_load_weights(self, is_nextn=True, weight_names=None):
-        super().post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
-        self._refresh_fp8_lm_head()
-
     def set_embed_and_head(self, embed, head):
         super().set_embed_and_head(embed, head)
         self._refresh_fp8_lm_head()
@@ -164,11 +166,6 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
         # The draft's lm_head stays at the checkpoint's bf16: an FP8 copy lowers the
         # draft's precision below what the checkpoint ships.
         return
-
-    def post_load_weights(self, is_nextn=True, weight_names=None):
-        super().post_load_weights(is_nextn=True, weight_names=weight_names)
-        if _use_aiter_gfx95:
-            _dsa_qproj_to_bf16(self)
 
 
 EntryClass = [Glm5NextForConditionalGenerationNextN]
