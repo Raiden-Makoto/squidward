@@ -268,3 +268,19 @@ Raw artifacts: `/sgl-workspace/agentx-runtime/down_share/down_share.hip` and `do
 Eager all-reduce of the TP group on 4 MI355X, mean of 30 calls.
 
 Raw artifacts: `/tmp/macui_argmax_tests/bench_ar.py` in the `macui-glm53-fp8-agentx` container on `smci355-ccs-aus-m12-17`.
+
+## Stopping the prefill sparse-attention kernel (#41615) from re-reading keys
+
+Nothing to gain: on real traffic the re-reads already hit cache. Every query row gathers its own 2,051 keys of 512 bytes (about 16 GB for a 16,384-token chunk), but the rows of a chunk draw them from 16,000 to 49,000 distinct keys (8 to 25 MB), and a tile of 16 neighbouring rows shares each key 3 to 8 times. With every key in cache the kernel takes the same time, so the time is the dot products and the softmax, not the gather.
+
+| Chunk (real top-k index lists, 16 heads) | Distinct keys | As served (ms) | Rows in 8 contiguous ranges (ms) | Rows in random order (ms) | Every key in a 2 MB cache (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 16,384 tokens, context to 16,640 | 16,384 | 1.844 | 1.860 | 1.859 | 1.852 |
+| 16,384 tokens, context to 33,024 | 32,768 | 2.055 | 1.880 | 1.950 | 1.848 |
+| 16,384 tokens, context to 65,792 | 16,384 | 1.970 | 1.864 | 1.867 | 1.856 |
+
+With random keys over a 300,000-token context instead (no sharing between rows) a 12,288-token chunk takes 1.859 ms, and 1.417 ms with every key in cache: 24% is the most a kernel that reads each key once could save, 0.4% of served time.
+
+Kernel timed alone on one MI355X on index lists dumped from the first large prefill chunks of an AgentX concurrency 16 warm-up; outputs are identical in every row order.
+
+Raw artifacts: `/data2/macui/glm53_fp8_stack/smla_idx_1217` (40 index lists) on `smci355-ccs-aus-m12-17`; `/tmp/macui_argmax_tests/bench_smla.py` and `bench_smla_real.py` in the `macui-glm53-fp8-agentx` container.
