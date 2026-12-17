@@ -24,7 +24,7 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.runtime_context import get_spec, mamba_track_grid
+from sglang.srt.runtime_context import get_parallel, get_spec, mamba_track_grid
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.verify_accept import TreeAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
@@ -68,6 +68,24 @@ _SHARDED_VERIFY_TARGET_MODEL_CLASSES = frozenset(
 _HIP_SHARDED_VERIFY_TARGET_MODEL_CLASSES = frozenset(
     {"Glm5NextForConditionalGeneration"}
 )
+_HIP_SHARDED_VERIFY_TP_SIZE = 4
+
+
+def _is_gfx950() -> bool:
+    return _is_hip and torch.cuda.get_device_properties(0).gcnArchName.startswith(
+        "gfx950"
+    )
+
+
+def _hip_sharded_verify_target(model) -> bool:
+    """GLM-5.3-Flash at TP4 on MI355X (gfx950): the verify tail was measured there,
+    for 1 to 32 requests of 6 rows. Other models, TP sizes and ROCm archs keep the
+    full-logits gather."""
+    return (
+        type(model).__name__ in _HIP_SHARDED_VERIFY_TARGET_MODEL_CLASSES
+        and _is_gfx950()
+        and get_parallel().tp_group.world_size == _HIP_SHARDED_VERIFY_TP_SIZE
+    )
 
 
 def bind_eagle_runtime_hooks(
@@ -105,9 +123,8 @@ def bind_eagle_runtime_hooks(
             is not STOCK_SPECULATIVE_RUNTIME_HOOKS.local_keys
         )
     elif (
-        _is_hip
-        and supports_sharded_verify
-        and type(model).__name__ in _HIP_SHARDED_VERIFY_TARGET_MODEL_CLASSES
+        supports_sharded_verify
+        and _hip_sharded_verify_target(model)
         and len(processors) == 1
         and spec_allows_vocab_shards(get_spec())
         and processors[0].enable_sharded_verify_always()

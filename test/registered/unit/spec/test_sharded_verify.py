@@ -7,7 +7,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
-from sglang.srt.speculative import eagle_utils
+from sglang.srt.speculative import eagle_utils, eagle_worker_common
 from sglang.srt.speculative.sharded_verify import (
     VocabShard,
     gather_full_logits,
@@ -120,6 +120,28 @@ class TestHipChainVerifyKeepsShards(CustomTestCase):
         for stage in ("grammar", "penalties", "logit_bias", "custom_logit_processor"):
             with self.subTest(stage=stage):
                 self.assertFalse(self._applies(SamplingFacts(**{stage: True})))
+
+
+class TestHipShardedVerifyTarget(CustomTestCase):
+    """The ROCm verify argmax on vocab shards is bound only where it was measured:
+    GLM-5.3-Flash's model class at TP4 on gfx950."""
+
+    def _target(self, name="Glm5NextForConditionalGeneration", world=4, gfx950=True):
+        model = type(name, (), {})()
+        parallel = SimpleNamespace(tp_group=SimpleNamespace(world_size=world))
+        with (
+            patch.object(eagle_worker_common, "_is_gfx950", lambda: gfx950),
+            patch.object(eagle_worker_common, "get_parallel", lambda: parallel),
+        ):
+            return eagle_worker_common._hip_sharded_verify_target(model)
+
+    def test_only_the_measured_cell_is_a_target(self):
+        self.assertTrue(self._target())
+        self.assertFalse(self._target(world=8))
+        self.assertFalse(self._target(world=2))
+        self.assertFalse(self._target(gfx950=False))
+        self.assertFalse(self._target(name="Glm5NextForConditionalGenerationNextN"))
+        self.assertFalse(self._target(name="Qwen3_5MoeForConditionalGeneration"))
 
 
 if __name__ == "__main__":
