@@ -238,21 +238,20 @@ Not tried: a kernel with large tiles shared through LDS (8 waves, weights and ac
 
 Raw artifacts: `/sgl-workspace/agentx-runtime/gu_proto/gateup_pf.hip` and `gu_bench_pf.py` in the `macui-glm53-fp8-agentx` container on `smci355-ccs-aus-m12-17`; the time split from `agentx_c16_profile_fp8head_1217_m12` under `/data2/macui/glm53_fp8_stack`.
 
-## Sharing an expert's weights across its row blocks in the prefill down GEMM
+## Reading an expert's weights once per workgroup in the prefill down GEMM
 
-Not built: the weight read is a small part of the kernel. With the weight stream removed altogether the down GEMM at 16,384 tokens drops by 50 to 100 us of 935 us, and a variant in which a wave takes two 64-row blocks of one expert with one read of the weights was no faster.
+Twice as slow. In the variant, the first wave of an expert in a workgroup loads each 16-column weight tile and leaves it in LDS for the other waves of that expert, with one barrier a tile; the output is bit-identical. The weight read it saves is a small part of the kernel, and the 64 barriers a wave cost more.
 
-| Prefill down GEMM at 16,384 tokens | us |
-| --- | ---: |
-| GEMM with stores, plus the per-token reduce (259 us) | 935 |
-| GEMM with stores | 689 |
-| GEMM without stores | 590 to 640 |
-| GEMM without stores and without the weight stream | 540 |
-| GEMM without stores, weight stream or MFMA | 466 |
+| Tokens (all 289 experts active) | Workgroups holding one expert | AITER down (us) | In-tree down GEMM (us) | Weights once per workgroup (us) |
+| ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 9% | 368.0 | 248.8 | 494.2 |
+| 8,192 | 48% | 697.4 | 402.4 | 847.7 |
+| 12,288 | 57% | 1,014.0 | 554.6 | 1,189.5 |
+| 16,384 | 65% | 1,335.0 | 687.3 | 1,474.2 |
 
-Kernel-level ablations of the kernel on one MI355X.
+Kernel-level CUDA-graph replays over 8 layers of weights on one MI355X, GEMM only (the per-token reduce is the same for both). Earlier ablations of the in-tree kernel at 16,384 tokens: without stores 590 to 640 us, without stores and without the weight stream 540 us, so the stream is 50 to 100 us; a wave taking two blocks of one expert with one read of the weights was no faster either.
 
-Raw artifacts: `/data2/macui/glm53_fp8_stack/moe_tune/down_proto_*.log` and `/sgl-workspace/agentx-runtime/down_proto` in the `macui-glm53-fp8-agentx` container on `smci355-ccs-aus-m12-17`.
+Raw artifacts: `/sgl-workspace/agentx-runtime/down_share/down_share.hip` and `down_share_bench.py`, and `/sgl-workspace/agentx-runtime/down_proto`, in the `macui-glm53-fp8-agentx` container on `smci355-ccs-aus-m12-17`.
 
 ## AITER's custom all-reduce instead of RCCL above 64 MiB (`AITER_CUSTOM_AR_MAX_SIZE=134217728`)
 
