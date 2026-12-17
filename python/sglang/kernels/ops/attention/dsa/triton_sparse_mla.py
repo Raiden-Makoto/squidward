@@ -694,9 +694,9 @@ class _KVWindow:
         return self._range
 
 
-# Rows from which the two page-bound reductions pay for themselves (measured on
-# MI355X: GLM-5.3-Flash TP4, 16 heads, top-k width 2051).
-_KV_WINDOW_MIN_ROWS = 2048
+# Fewest rows the window was measured on (MI355X: GLM-5.3-Flash TP4, 16 heads,
+# top-k width 2051); the single-pass kernel takes over from the split-K plan there.
+GLM53_KV_WINDOW_MIN_ROWS = 1024
 _KV_WINDOW_ON = envs.SGLANG_ROCM_SPARSE_MLA_KV_WINDOW.get()
 
 
@@ -707,21 +707,25 @@ def _glm53_kv_window(
     idx: torch.Tensor,
     d_v: int,
     kv_scaled: bool,
+    page_bounds: tuple[int, int] | None,
 ) -> tuple[_KVWindow, int] | None:
-    """The sub-2 GiB KV window covering every page ``idx`` names, or None.
+    """The sub-2 GiB KV window over pages ``page_bounds`` (first, last), or None.
 
     A serving KV pool is one storage far above 2 GiB, which costs the prefill
-    kernel its buffer-op lowering although one request's pages span a few MiB.
-    Only the validated GLM-5.3 shape opts in; anything else, a pool already
-    below 2 GiB, a request spanning 2 GiB or more, and CUDA-graph capture (the
-    bounds are read on the host) keep the whole-pool launch.
+    kernel its buffer-op lowering although one batch's pages span a few MiB.
+    The caller vouches that every page ``idx`` names lies within the bounds; it
+    knows them from the batch's page table, where reading them off ``idx`` costs
+    more than the window saves. Only the validated GLM-5.3 shape opts in;
+    anything else, a pool already below 2 GiB, pages spanning 2 GiB or more and
+    CUDA-graph capture (the window is one batch's) keep the whole-pool launch.
     """
     seq, heads, _ = q_nope.shape
     dim = kv.shape[-1]
     if (
-        not _KV_WINDOW_ON
+        page_bounds is None
+        or not _KV_WINDOW_ON
         or kv_scaled
-        or seq < _KV_WINDOW_MIN_ROWS
+        or seq < GLM53_KV_WINDOW_MIN_ROWS
         or kv.dim() != 3
         or kv.stride(0) != dim
         or kv.untyped_storage().nbytes() <= _I32_MAX
@@ -739,13 +743,14 @@ def _glm53_kv_window(
         or torch.cuda.is_current_stream_capturing()
     ):
         return None
-    last = int(idx.max())
-    if last < 0:
-        return None
-    # -1 marks an unused slot; it must not win the minimum.
-    first = int(torch.where(idx < 0, last, idx).min())
+    first, last = page_bounds
     num_pages = last - first + 1
-    if last >= kv.shape[0] or num_pages * dim * kv.element_size() > _I32_MAX:
+    if (
+        first < 0
+        or num_pages <= 0
+        or last >= kv.shape[0]
+        or num_pages * dim * kv.element_size() > _I32_MAX
+    ):
         return None
     return _KVWindow(kv, first, num_pages), first
 
@@ -760,6 +765,7 @@ def _triton_sparse_mla_fwd_single(
     d_v: int = 512,
     return_lse: bool = False,
     bf16_dot: bool = False,
+    kv_page_bounds: tuple[int, int] | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Single-pass prefill: grid=(seq,), loops over all topk per CTA."""
     kv, kv_scaled = _as_scaled_fp8_kv(kv, d_v, q_rope.shape[-1])
@@ -792,7 +798,9 @@ def _triton_sparse_mla_fwd_single(
     # regimes to retain different autotuned configurations.
     seq_bucket = int(not use_fp8_dot and seq >= _LONG_PREFILL_SEQ_THRESHOLD)
     kv_arg, window_args = kv, {}
-    window = _glm53_kv_window(q_nope, q_rope, kv, idx_flat, d_v, kv_scaled)
+    window = _glm53_kv_window(
+        q_nope, q_rope, kv, idx_flat, d_v, kv_scaled, kv_page_bounds
+    )
     if window is not None:
         kv_arg = window[0]
         window_args = {"page_base": window[1], "KV_WINDOW": True}
@@ -1907,6 +1915,7 @@ def triton_sparse_mla_fwd(
     max_topk_length: int | None = None,
     return_lse: bool = False,
     bf16_dot: bool = False,
+    kv_page_bounds: tuple[int, int] | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Unified sparse MLA forward. Auto-selects single-pass vs split-K.
 
@@ -1916,6 +1925,9 @@ def triton_sparse_mla_fwd(
     max_topk_length is its host-known batch maximum.
     bf16_dot: with a raw (unscaled) FP8 KV and BF16 q, upcast the KV and run the
     dots in BF16 instead of casting q and the probabilities to FP8.
+    kv_page_bounds: the caller's (first, last) page such that every index lies
+    within them, or None; lets long GLM-5.3 prefill on gfx950 read a KV pool
+    above 2 GiB through a window below it (see _glm53_kv_window).
 
     Returns [1, seq, H, d_v] bf16 to match tilelang_sparse_fwd, and with
     return_lse also its [seq, H] fp32 natural-log LSE (-inf for rows with no key).
@@ -2048,6 +2060,7 @@ def triton_sparse_mla_fwd(
             d_v,
             return_lse=return_lse,
             bf16_dot=bf16_dot,
+            kv_page_bounds=kv_page_bounds,
         )
     kv_splits = min(
         _kv_splits_heuristic(
