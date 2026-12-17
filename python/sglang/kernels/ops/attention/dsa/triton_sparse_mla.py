@@ -819,6 +819,9 @@ def _triton_sparse_mla_fwd_single(
         q_nope, q_rope, kv, idx_flat, d_v, kv_scaled, kv_page_bounds
     )
     if window is not None:
+        print_info_once(
+            "sparse MLA prefill: reading the KV pool through a window below 2 GiB"
+        )
         if _KV_WINDOW_CHECK:
             _check_kv_window(idx_flat, window[1], window[0].shape[0])
         kv_arg = window[0]
