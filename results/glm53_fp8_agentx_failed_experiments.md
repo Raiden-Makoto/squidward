@@ -303,3 +303,31 @@ One rank's shard, `[rows, 4096] x [38720, 4096]` BF16, CUDA-graph replays over 4
 Does not take this model's verify calls: it serves calls without a work table, and GLM-5.3-Flash's verify passes the grouped work table of #53959, which is the same optimization for this path. Index scoring here is already 11.4 us a DSA layer at 8 requests (0.125 ms of the 14.2 ms decode cycle); the PR's baseline is 272 to 310 us on GLM-5.2's unpooled index.
 
 Raw artifacts: `agentx_c16_profile_fp8head_1217_m12` under `/data2/macui/glm53_fp8_stack` on `smci355-ccs-aus-m12-17`.
+
+## KV window with the page bounds scanned off the index list every layer
+
+Gave back in serving what it saved in the kernel. The prefill sparse-attention kernel reads a KV pool above 2 GiB through a window below 2 GiB (kept, in #41615); this first version found the window's first and last page by scanning the `[rows, 2051]` index list in every DSA layer.
+
+| Prefill steps of 8,193-16,384 tokens, per 1,000 tokens | Whole pool | Window, bounds scanned every layer |
+| --- | ---: | ---: |
+| Sparse-attention kernel (ms) | 2.455 | 1.745 |
+| Step wall time (ms) | 25.93 | 25.90 |
+
+The scan costs two reductions over the index list and two host syncs a layer. The kept version reads the bounds once per forward from the batch's page table: kernel 1.763 ms per 1,000 tokens with the launch count back at the whole-pool level.
+
+AgentX concurrency 16 profiles on GPUs 0-3 of `smci355-ccs-aus-m12-17`. Raw artifacts: `agentx_c16_profile_fp8head_1217_m12` (whole pool), `agentx_c16_profile_kvwin_1217_m12` (scanned), `agentx_c16_profile_kvwin2_1217_m12` (kept) under `/data2/macui/glm53_fp8_stack`.
+
+## KV window for the decode-size sparse-attention kernels
+
+Nothing to gain: at decode and verify row counts the kernels take the same time on a pool below 2 GiB and on the 8.39 GiB serving pool, so the 2 GiB lowering that slows long prefill does not cost them anything.
+
+| Rows | Split-K decode, pool below 2 GiB (us) | Split-K decode, 8.39 GiB pool (us) | BF16-dot draft call, below 2 GiB (us) | BF16-dot draft call, 8.39 GiB (us) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 60.2 | 60.3 | 75.3 | 73.9 |
+| 8 | 60.7 | 60.9 | 74.7 | 74.5 |
+| 48 | 60.7 | 60.7 | 75.1 | 75.6 |
+| 96 | 60.4 | 60.6 | 76.9 | 76.3 |
+
+Eager calls on one MI355X (launch overhead included), FP8 KV, 16 heads, real 2,051-wide index rows. Prefill index scoring is not exposed either: it reads a gathered prefix buffer, not the pool.
+
+Raw artifacts: `/tmp/macui_argmax_tests/bench_dec_pool.py` in the `macui-glm53-fp8-agentx` container on `smci355-ccs-aus-m12-17`.
