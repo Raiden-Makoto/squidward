@@ -205,3 +205,19 @@ Not built: it was a fix for an acceptance loss of the FP8 draft LM head that thr
 Acceptance length is weighted by the number of running requests. On the checkpoint's LM-head weights the logit error is 3.5% of the logit spread for FP8 weights and activations and 0.9% for INT8 weights with BF16 activations.
 
 Raw artifacts: `gsm8k_head3_bf16_1217` and `gsm8k_head3_fp8_1217` under `/data2/macui/glm53_fp8_stack` on `smci355-ccs-aus-m12-17`.
+
+## Folding the MoE activation quantizations into the gate-up kernel
+
+Slower than the two separate quant launches it removes. The 94 quant launches of a decode cycle cost 4.4 us each (0.415 ms at 8 requests), close to the launch floor. A prototype gate-up kernel that writes the intermediate already quantized needs a row's whole 128-column group in one workgroup, which brings back the step at every multiple of 64 distinct experts; quantizing the input in registers as well adds the conversion of every activation in every wave.
+
+| Distinct experts, 48 rows | Quant + gate-up + quant, three launches (us) | Output quant inside (us) | Both quants inside (us) |
+| ---: | ---: | ---: | ---: |
+| 33 | 36.7 | 40.3 | 60.3 |
+| 64 | 52.7 | 78.7 | 93.2 |
+| 96 | 74.1 | 83.3 | 96.3 |
+| 130 | 94.2 | 112.9 | 135.3 |
+| 190 | 128.5 | 132.1 | 153.6 |
+
+Kernel-level CUDA-graph replays over 8 layers of weights on one MI355X; 12 and 72 rows show the same order. With the output quant inside, 99.9% of the FP8 bytes equal AITER's.
+
+Raw artifacts: `/sgl-workspace/agentx-runtime/gu_proto/gateup_q.hip` and `gu_bench_q.py` in the `macui-glm53-fp8-agentx` container on `smci355-ccs-aus-m12-17`.
