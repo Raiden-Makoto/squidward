@@ -981,6 +981,14 @@ inline constexpr uint32_t split_floor(uint32_t batch_size) {
   return batch_size <= 8 ? 40960 : batch_size <= 16 ? 49152 : batch_size <= 32 ? 65536 : 114688;
 }
 
+/// split_floor for KPOOL rows (pooled keys): the staged expansion to tokens makes
+/// the split's epilogue dearer, so a row has to be longer to pay for it, and past
+/// 32 rows one block per row stays ahead up to 512K tokens. Measured on MI355X
+/// from a CUDA graph, top-512 pools of 4 tokens (GLM-5.3-Flash).
+inline constexpr uint32_t split_floor_kpool(uint32_t batch_size) {
+  return batch_size <= 8 ? 57344 : batch_size <= 16 ? 61440 : batch_size <= 32 ? 73728 : UINT32_MAX;
+}
+
 /// A cache line each: rows reserve their output slots with atomics on these,
 /// and packing four rows into one line makes those atomics serialize across
 /// rows that have nothing to do with each other.
@@ -1204,13 +1212,13 @@ TOPK_KERNEL void topk_split_select(const __grid_constant__ TopKPagedParams param
   auto problem = params.problem(row);
   constexpr bool kNeedStaging = kMode != TopKMode::INDICES;
   __shared__ impl::MaxSmem<Register4::Smem, Streaming::Smem, TopKSplit::Smem> smem;
+  __shared__ int32_t s_topk_indices[kNeedStaging ? kMaxTopK : 1];
 
   // Rows too short to be worth splitting were skipped by the histogram pass;
   // rank 0 runs them on the ordinary one-block paths and the rest retire, the
   // same election the cluster kernel makes for its short items.
   if (problem.seq_len <= ws.floor) {
     if (rank != 0) return;
-    __shared__ int32_t s_topk_indices[kNeedStaging ? kMaxTopK : 1];
     if (problem.seq_len <= problem.topk) {
       return trivial_transform<false, kMode>(problem, params.get_transform<kMode>(row));
     }
@@ -1238,7 +1246,16 @@ TOPK_KERNEL void topk_split_select(const __grid_constant__ TopKPagedParams param
 
   TopKSplit::clear_row(row_hist);
   TopKSplit::finish_ties(problem, ties, split_smem);
-  if constexpr (kNeedStaging) {
+  if constexpr (kMode == TopKMode::KPOOL) {
+    // The selected pools sit at the head of the row their expansion overwrites,
+    // so stage them first, as the cluster epilogue of topk_main_kernel does.
+    __syncthreads();
+    for_each_item(problem.topk, [&](uint32_t tx, uint32_t) { s_topk_indices[tx] = problem.out[tx]; });
+    __syncthreads();
+    const auto out = problem.out;
+    problem.out = s_topk_indices;
+    paged_transform<kMode>(problem, out, params.get_transform<kMode>(row));
+  } else if constexpr (kNeedStaging) {
     // problem.out is already the destination, and paged_transform reads every
     // slot into registers before writing any, so transforming in place is safe.
     __syncthreads();
@@ -1305,12 +1322,12 @@ inline const SplitResources& split_resources(int device_id) {
 
 /// How many blocks to give each row (zero = one block per row) and their scratch.
 /// Both bounds are measured: split_floor for length, kSplitBlocks for spread.
-inline auto split_plan(uint32_t batch_size, uint32_t max_seq_len, DLDevice device)
+inline auto split_plan(uint32_t batch_size, uint32_t max_seq_len, DLDevice device, bool kpool)
     -> std::pair<uint32_t, SplitWorkspace> {
   const auto& res = split_resources(device.device_id);
   if (res.cu <= 0 || batch_size == 0 || batch_size > res.max_rows) return {0, {}};
   const auto split = std::clamp<uint32_t>(kSplitBlocks / batch_size, kSplitMin, kSplitMax);
-  const auto floor = split_floor(batch_size);
+  const auto floor = kpool ? split_floor_kpool(batch_size) : split_floor(batch_size);
   if (split < kSplitMin || max_seq_len <= floor) return {0, {}};
   auto ws = res.ws;
   ws.split = split;
@@ -1435,8 +1452,9 @@ struct TopKKernel {
     // Split dispatch. One block per row leaves a long row latency bound on one
     // CU however idle the rest is; split_plan decides where a second launch pays.
     // PDL stays off: the hist -> select kernel boundary is the barrier.
-    if constexpr (kMode != TopKMode::KPOOL) {
-      if (const auto [split, split_ws] = split_plan(batch_size, max_seq_len, device); split >= kSplitMin) {
+    {
+      const auto [split, split_ws] = split_plan(batch_size, max_seq_len, device, kMode == TopKMode::KPOOL);
+      if (split >= kSplitMin) {
         LaunchKernel({batch_size, split}, kBlockSize, device)
             .config({.use_pdl = false})
             .launch(topk_split_hist, params, split_ws);
