@@ -595,6 +595,8 @@ def test_glm53_kv_window_is_bitwise_identical(seq, first_page, monkeypatch):
     )
     window, page_base = windows[-1]
     assert page_base == first_page
+    # The autotuner's pruning sizes its tiles from whichever KV argument it sees.
+    assert tsm._sparse_mla_block_k(window) == tsm._sparse_mla_block_k(kv)
     assert window.ptr_range() == span * 512
     assert window.data_ptr() == kv.data_ptr() + first_page * 512
 

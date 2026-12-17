@@ -693,6 +693,9 @@ class _KVWindow:
     def ptr_range(self) -> int:
         return self._range
 
+    def element_size(self) -> int:
+        return self.kv.element_size()
+
 
 # Fewest rows the window was measured on (MI355X: GLM-5.3-Flash TP4, 16 heads,
 # top-k width 2051); the single-pass kernel takes over from the split-K plan there.
