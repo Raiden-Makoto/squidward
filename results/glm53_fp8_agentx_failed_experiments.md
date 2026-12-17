@@ -284,3 +284,22 @@ With random keys over a 300,000-token context instead (no sharing between rows) 
 Kernel timed alone on one MI355X on index lists dumped from the first large prefill chunks of an AgentX concurrency 16 warm-up; outputs are identical in every row order.
 
 Raw artifacts: `/data2/macui/glm53_fp8_stack/smla_idx_1217` (40 index lists) on `smci355-ccs-aus-m12-17`; `/tmp/macui_argmax_tests/bench_smla.py` and `bench_smla_real.py` in the `macui-glm53-fp8-agentx` container.
+
+## AITER tuned GEMM for the target's BF16 LM head (#47485)
+
+No difference: for this LM head AITER's tuned GEMM runs the same hipBLASLt kernel as `torch`, and that kernel is already at the weight-read bound (317 MB a rank, about 53 us).
+
+| Verify rows | torch (us) | AITER tuned GEMM (us) |
+| ---: | ---: | ---: |
+| 6 | 61.8 | 61.8 |
+| 24 | 63.7 | 63.8 |
+| 48 | 63.4 | 63.5 |
+| 96 | 66.6 | 66.6 |
+
+One rank's shard, `[rows, 4096] x [38720, 4096]` BF16, CUDA-graph replays over 4 copies of the weights on one MI355X.
+
+## In-tree index scoring kernel for decode and MTP-verify rows (#47897)
+
+Does not take this model's verify calls: it serves calls without a work table, and GLM-5.3-Flash's verify passes the grouped work table of #53959, which is the same optimization for this path. Index scoring here is already 11.4 us a DSA layer at 8 requests (0.125 ms of the 14.2 ms decode cycle); the PR's baseline is 272 to 310 us on GLM-5.2's unpooled index.
+
+Raw artifacts: `agentx_c16_profile_fp8head_1217_m12` under `/data2/macui/glm53_fp8_stack` on `smci355-ccs-aus-m12-17`.
