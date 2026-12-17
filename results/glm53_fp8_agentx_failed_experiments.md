@@ -221,3 +221,19 @@ Slower than the two separate quant launches it removes. The 94 quant launches of
 Kernel-level CUDA-graph replays over 8 layers of weights on one MI355X; 12 and 72 rows show the same order. With the output quant inside, 99.9% of the FP8 bytes equal AITER's.
 
 Raw artifacts: `/sgl-workspace/agentx-runtime/gu_proto/gateup_q.hip` and `gu_bench_q.py` in the `macui-glm53-fp8-agentx` container on `smci355-ccs-aus-m12-17`.
+
+## A prefill MoE gate-up kernel built like the decode one (one wave per row block and column strip, no LDS)
+
+Two to four times slower than AITER's gate-up at prefill sizes. Prefill steps are 20.3% of served time at concurrency 16 and the MoE gate-up 2.9% of it, but the decode kernel's design does not carry over: with thousands of rows every one of the 32 column strips streams the rows' activations again, and widening a wave to more rows makes it worse.
+
+| Tokens (all 289 experts active) | AITER gate-up (us) | Prototype, 64 rows a wave (us) | Prototype, 256 rows a wave (us) |
+| ---: | ---: | ---: | ---: |
+| 4,096 | 449.8 | 857.6 | 1,259.6 |
+| 8,192 | 687.2 | 1,645.2 | 2,365.8 |
+| 16,384 | 1,202.9 | 3,175.6 | 4,483.5 |
+
+Kernel-level CUDA-graph replays over 8 layers of weights on one MI355X; the prototype's output matches AITER's to 1e-5. AITER's gate-up is 215.9 / 379.4 / 448.4 / 688.3 / 939.4 / 1,203.7 us at 1,024 / 2,560 / 4,096 / 8,192 / 12,288 / 16,384 tokens: about 200 us to read the experts' weights and 61.5 us per 1,000 tokens.
+
+Not tried: a kernel with large tiles shared through LDS (8 waves, weights and activations each read once per tile), the design ROCm/aiter#8756 uses. That PR does not apply here: it covers per-rank intermediate 1024 and needs power-of-two weight scales, which this checkpoint does not have. Reading everything once and running the FP8 MFMA at its peak would take about 390 us at 8,192 tokens, so a perfect kernel is worth at most 1.2% of served time.
+
+Raw artifacts: `/sgl-workspace/agentx-runtime/gu_proto/gateup_pf.hip` and `gu_bench_pf.py` in the `macui-glm53-fp8-agentx` container on `smci355-ccs-aus-m12-17`; the time split from `agentx_c16_profile_fp8head_1217_m12` under `/data2/macui/glm53_fp8_stack`.
