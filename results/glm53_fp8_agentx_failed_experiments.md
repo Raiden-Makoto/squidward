@@ -237,3 +237,35 @@ Kernel-level CUDA-graph replays over 8 layers of weights on one MI355X; the prot
 Not tried: a kernel with large tiles shared through LDS (8 waves, weights and activations each read once per tile), the design ROCm/aiter#8756 uses. That PR does not apply here: it covers per-rank intermediate 1024 and needs power-of-two weight scales, which this checkpoint does not have. Reading everything once and running the FP8 MFMA at its peak would take about 390 us at 8,192 tokens, so a perfect kernel is worth at most 1.2% of served time.
 
 Raw artifacts: `/sgl-workspace/agentx-runtime/gu_proto/gateup_pf.hip` and `gu_bench_pf.py` in the `macui-glm53-fp8-agentx` container on `smci355-ccs-aus-m12-17`; the time split from `agentx_c16_profile_fp8head_1217_m12` under `/data2/macui/glm53_fp8_stack`.
+
+## Sharing an expert's weights across its row blocks in the prefill down GEMM
+
+Not built: the weight read is a small part of the kernel. With the weight stream removed altogether the down GEMM at 16,384 tokens drops by 50 to 100 us of 935 us, and a variant in which a wave takes two 64-row blocks of one expert with one read of the weights was no faster.
+
+| Prefill down GEMM at 16,384 tokens | us |
+| --- | ---: |
+| GEMM with stores, plus the per-token reduce (259 us) | 935 |
+| GEMM with stores | 689 |
+| GEMM without stores | 590 to 640 |
+| GEMM without stores and without the weight stream | 540 |
+| GEMM without stores, weight stream or MFMA | 466 |
+
+Kernel-level ablations of the kernel on one MI355X.
+
+Raw artifacts: `/data2/macui/glm53_fp8_stack/moe_tune/down_proto_*.log` and `/sgl-workspace/agentx-runtime/down_proto` in the `macui-glm53-fp8-agentx` container on `smci355-ccs-aus-m12-17`.
+
+## AITER's custom all-reduce instead of RCCL above 64 MiB (`AITER_CUSTOM_AR_MAX_SIZE=134217728`)
+
+3% faster at the sizes it changes, under 0.1% of served time. Prefill chunks above 8,192 tokens all-reduce more than AITER's 64 MiB cap and go to RCCL; both move about 100 GiB/s per GPU.
+
+| Tokens (BF16 [tokens, 4096], TP4) | MiB | RCCL (us) | AITER custom all-reduce (us) |
+| ---: | ---: | ---: | ---: |
+| 8,192 | 64 | - | 613 |
+| 8,193 | 64 | 642 | 615 |
+| 10,240 | 80 | 797 | 765 |
+| 12,288 | 96 | 949 | 918 |
+| 16,384 | 128 | 1,257 | 1,222 |
+
+Eager all-reduce of the TP group on 4 MI355X, mean of 30 calls.
+
+Raw artifacts: `/tmp/macui_argmax_tests/bench_ar.py` in the `macui-glm53-fp8-agentx` container on `smci355-ccs-aus-m12-17`.
