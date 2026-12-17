@@ -566,11 +566,12 @@ def _glm53_window_case(seq, first_page, span, seed=0):
 
 
 @pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 GLM-5.3 prefill only")
-@pytest.mark.parametrize("seq", [2048, 4096])
+@pytest.mark.parametrize("seq", [1024, 4096])
 @pytest.mark.parametrize("first_page", [0, 3_000_000])
 def test_glm53_kv_window_is_bitwise_identical(seq, first_page, monkeypatch):
     """Reading a pool above 2 GiB through its sub-2 GiB window changes no bit."""
-    kv, q_nope, q_rope, idx = _glm53_window_case(seq, first_page, 40_000, seed=seq)
+    span = 40_000
+    kv, q_nope, q_rope, idx = _glm53_window_case(seq, first_page, span, seed=seq)
     sm_scale = 512**-0.5
     windows = []
     glm53_kv_window = tsm._glm53_kv_window
@@ -580,15 +581,23 @@ def test_glm53_kv_window_is_bitwise_identical(seq, first_page, monkeypatch):
         return windows[-1]
 
     monkeypatch.setattr(tsm, "_glm53_kv_window", record)
+    # The caller's bounds are those of the batch's page table: a superset of the
+    # pages the rows name.
+    bounds = (first_page, first_page + span - 1)
     out, lse = triton_sparse_mla_fwd(
-        q_nope, q_rope, kv, idx.unsqueeze(1), sm_scale, return_lse=True
+        q_nope,
+        q_rope,
+        kv,
+        idx.unsqueeze(1),
+        sm_scale,
+        return_lse=True,
+        kv_page_bounds=bounds,
     )
     window, page_base = windows[-1]
-    assert page_base == first_page + int(idx[idx >= 0].min() - first_page)
-    assert window.ptr_range() <= 40_000 * 512
-    assert window.data_ptr() == kv.data_ptr() + page_base * 512
+    assert page_base == first_page
+    assert window.ptr_range() == span * 512
+    assert window.data_ptr() == kv.data_ptr() + first_page * 512
 
-    monkeypatch.setattr(tsm, "_KV_WINDOW_ON", False)
     ref, ref_lse = triton_sparse_mla_fwd(
         q_nope, q_rope, kv, idx.unsqueeze(1), sm_scale, return_lse=True
     )
@@ -599,27 +608,31 @@ def test_glm53_kv_window_is_bitwise_identical(seq, first_page, monkeypatch):
 
 
 @pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 GLM-5.3 prefill only")
-def test_glm53_kv_window_falls_back():
-    kv, q_nope, q_rope, idx = _glm53_window_case(2048, 1_000_000, 4096)
+def test_glm53_kv_window_falls_back(monkeypatch):
+    first_page, span = 1_000_000, 4096
+    kv, q_nope, q_rope, idx = _glm53_window_case(1024, first_page, span)
+    bounds = (first_page, first_page + span - 1)
 
-    def window(q_nope=q_nope, q_rope=q_rope, kv=kv, idx=idx, d_v=512, scaled=False):
-        return tsm._glm53_kv_window(q_nope, q_rope, kv, idx, d_v, scaled)
+    def window(
+        q_nope=q_nope, q_rope=q_rope, kv=kv, idx=idx, scaled=False, bounds=bounds
+    ):
+        return tsm._glm53_kv_window(q_nope, q_rope, kv, idx, 512, scaled, bounds)
 
     assert window() is not None
+    # a caller that does not know the batch's pages
+    assert window(bounds=None) is None
     # below the measured row count
-    assert window(q_nope=q_nope[:2047], idx=idx[:2047]) is None
+    assert window(q_nope=q_nope[:1023], idx=idx[:1023]) is None
     # a pool that already gets the buffer-op lowering
     assert window(kv=kv[:2_000_000].clone()) is None
-    # a request spanning 2 GiB or more
-    wide = idx.clone()
-    wide[0, 0], wide[0, 1] = 0, _GLM53_WINDOW_POOL - 1
-    assert window(idx=wide) is None
-    # no key at all, and a page outside the pool
-    assert window(idx=torch.full_like(idx, -1)) is None
-    beyond = idx.clone()
-    beyond[0, 0] = _GLM53_WINDOW_POOL
-    assert window(idx=beyond) is None
+    # pages spanning 2 GiB or more, and pages outside the pool
+    assert window(bounds=(0, _GLM53_WINDOW_POOL - 1)) is None
+    assert window(bounds=(first_page, _GLM53_WINDOW_POOL)) is None
+    assert window(bounds=(-1, first_page)) is None
+    assert window(bounds=(first_page, first_page - 1)) is None
     # shapes outside the validated GLM-5.3 envelope: another top-k width, 64 heads
     assert window(idx=idx[:, :2048].contiguous()) is None
     assert window(q_nope=q_nope.repeat(1, 4, 1), q_rope=q_rope.repeat(1, 4, 1)) is None
     assert window(scaled=True) is None
+    monkeypatch.setattr(tsm, "_KV_WINDOW_ON", False)
+    assert window() is None
