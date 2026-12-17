@@ -20,6 +20,7 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.metadata import q8kv8_topk_length_from_indices
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+from sglang.srt.environ import envs
 from sglang.srt.utils import get_device_core_count, is_gfx95_supported, print_info_once
 
 _ASYNC_COPY_OFF_ARCHES = frozenset({"gfx950"})
@@ -537,6 +538,8 @@ def _sparse_mla_fwd_split_dim_kernel(
     BLOCK_N: tl.constexpr,
     lse_out_ptr=None,
     STORE_LSE: tl.constexpr = False,
+    page_base=0,  # first page of the KV window kv_ptr points at (KV_WINDOW only)
+    KV_WINDOW: tl.constexpr = False,
 ):
     s_i = tl.program_id(0).to(tl.int64)
 
@@ -578,7 +581,10 @@ def _sparse_mla_fwd_split_dim_kernel(
         kmask = (k0 + n) < topk
         idx = tl.load(idx_ptr + s_i * topk + k0 + n, mask=kmask, other=-1)
         valid = (idx >= 0) & kmask
-        page = tl.where(valid, idx, 0).to(tl.int64)
+        if KV_WINDOW:
+            page = tl.where(valid, idx - page_base, 0).to(tl.int64)
+        else:
+            page = tl.where(valid, idx, 0).to(tl.int64)
         kbase = kv_ptr + page[:, None] * DIM
 
         kv0 = _load_kv_group(kbase, valid, 0, D_V, KV_SCALED).to(input_type)
@@ -663,6 +669,87 @@ def _sparse_mla_fwd_split_dim_kernel(
         )
 
 
+class _KVWindow:
+    """A run of KV pool rows handed to Triton as a pointer with its own range.
+
+    The AMD backend lowers loads to buffer ops (32-bit offsets, masking for free)
+    only for a pointer whose range is below 2 GiB; it reads the range from
+    ``ptr_range()`` when the argument has one and from the tensor's whole storage
+    otherwise. ``kv`` is kept alive by the reference.
+    """
+
+    def __init__(self, kv: torch.Tensor, first_page: int, num_pages: int):
+        row_bytes = kv.shape[-1] * kv.element_size()
+        self.kv = kv
+        self.dtype = kv.dtype
+        self.device = kv.device
+        self.shape = (num_pages, *kv.shape[1:])
+        self._ptr = kv.data_ptr() + first_page * row_bytes
+        self._range = num_pages * row_bytes
+
+    def data_ptr(self) -> int:
+        return self._ptr
+
+    def ptr_range(self) -> int:
+        return self._range
+
+
+# Rows from which the two page-bound reductions pay for themselves (measured on
+# MI355X: GLM-5.3-Flash TP4, 16 heads, top-k width 2051).
+_KV_WINDOW_MIN_ROWS = 2048
+_KV_WINDOW_ON = envs.SGLANG_ROCM_SPARSE_MLA_KV_WINDOW.get()
+
+
+def _glm53_kv_window(
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    kv: torch.Tensor,
+    idx: torch.Tensor,
+    d_v: int,
+    kv_scaled: bool,
+) -> tuple[_KVWindow, int] | None:
+    """The sub-2 GiB KV window covering every page ``idx`` names, or None.
+
+    A serving KV pool is one storage far above 2 GiB, which costs the prefill
+    kernel its buffer-op lowering although one request's pages span a few MiB.
+    Only the validated GLM-5.3 shape opts in; anything else, a pool already
+    below 2 GiB, a request spanning 2 GiB or more, and CUDA-graph capture (the
+    bounds are read on the host) keep the whole-pool launch.
+    """
+    seq, heads, _ = q_nope.shape
+    dim = kv.shape[-1]
+    if (
+        not _KV_WINDOW_ON
+        or kv_scaled
+        or seq < _KV_WINDOW_MIN_ROWS
+        or kv.dim() != 3
+        or kv.stride(0) != dim
+        or kv.untyped_storage().nbytes() <= _I32_MAX
+        or not can_use_glm53_triton_sparse_attention(
+            q_dtype=q_nope.dtype,
+            kv_dtype=kv.dtype,
+            num_tokens=seq,
+            num_heads=heads,
+            q_nope_dim=q_nope.shape[-1],
+            q_rope_dim=q_rope.shape[-1],
+            kv_dim=dim,
+            d_v=d_v,
+            topk_width=idx.shape[-1],
+        )
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    last = int(idx.max())
+    if last < 0:
+        return None
+    # -1 marks an unused slot; it must not win the minimum.
+    first = int(torch.where(idx < 0, last, idx).min())
+    num_pages = last - first + 1
+    if last >= kv.shape[0] or num_pages * dim * kv.element_size() > _I32_MAX:
+        return None
+    return _KVWindow(kv, first, num_pages), first
+
+
 @_no_async_copy()
 def _triton_sparse_mla_fwd_single(
     q_nope: torch.Tensor,
@@ -704,6 +791,11 @@ def _triton_sparse_mla_fwd_single(
     # Keep FP8 in one cache bucket while allowing the two target BF16 prefill
     # regimes to retain different autotuned configurations.
     seq_bucket = int(not use_fp8_dot and seq >= _LONG_PREFILL_SEQ_THRESHOLD)
+    kv_arg, window_args = kv, {}
+    window = _glm53_kv_window(q_nope, q_rope, kv, idx_flat, d_v, kv_scaled)
+    if window is not None:
+        kv_arg = window[0]
+        window_args = {"page_base": window[1], "KV_WINDOW": True}
     if H < 16:
         # Pad H to 16 so the FP8 dot path maps to native MFMA tiles on CDNA4.
         # Without padding, M=H<16 FP8 dots fall back to a scalar path.
@@ -730,7 +822,7 @@ def _triton_sparse_mla_fwd_single(
         _sparse_mla_fwd_split_dim_kernel[(seq,)](
             q_nope_pad,
             q_rope_pad,
-            kv,
+            kv_arg,
             idx_flat,
             out_pad,
             qk_scale,
@@ -750,6 +842,7 @@ def _triton_sparse_mla_fwd_single(
             SEQ_BUCKET=seq_bucket,
             lse_out_ptr=lse,
             STORE_LSE=return_lse,
+            **window_args,
         )
         out = out_pad[:, :H, :].contiguous()
         if return_lse:
@@ -763,7 +856,7 @@ def _triton_sparse_mla_fwd_single(
         _sparse_mla_fwd_split_dim_kernel[(seq,)](
             q_nope,
             q_rope,
-            kv,
+            kv_arg,
             idx_flat,
             out,
             qk_scale,
@@ -783,6 +876,7 @@ def _triton_sparse_mla_fwd_single(
             SEQ_BUCKET=seq_bucket,
             lse_out_ptr=lse,
             STORE_LSE=return_lse,
+            **window_args,
         )
     return (out.unsqueeze(0), lse) if return_lse else out.unsqueeze(0)
 

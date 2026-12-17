@@ -538,3 +538,88 @@ def test_dcp_partial_reads_the_indexer_local_slots():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+_GLM53_TOPK_WIDTH = 2051
+_GLM53_WINDOW_POOL = (1 << 22) + 4096  # 512-byte rows: just above 2 GiB
+
+
+def _glm53_window_case(seq, first_page, span, seed=0):
+    """GLM-5.3-Flash TP4 prefill rows whose keys sit in [first_page, first_page + span)."""
+    gen = torch.Generator(device=_DEVICE).manual_seed(seed)
+    kv = torch.empty(
+        _GLM53_WINDOW_POOL, 1, 512, device=_DEVICE, dtype=torch.float8_e4m3fn
+    )
+    keys = 0.5 * torch.randn(span, 1, 512, device=_DEVICE, generator=gen)
+    kv[first_page : first_page + span] = keys.to(torch.float8_e4m3fn)
+    idx = first_page + torch.randint(
+        0, span, (seq, _GLM53_TOPK_WIDTH), device=_DEVICE, generator=gen
+    ).to(torch.int32)
+    # Ragged rows: unused slots are -1, and one row has no key at all.
+    idx[::3, 1500:] = -1
+    idx[1] = -1
+    q_nope = (0.5 * torch.randn(seq, 16, 512, device=_DEVICE, generator=gen)).to(
+        torch.bfloat16
+    )
+    q_rope = torch.empty(seq, 16, 0, device=_DEVICE, dtype=torch.bfloat16)
+    return kv, q_nope, q_rope, idx
+
+
+@pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 GLM-5.3 prefill only")
+@pytest.mark.parametrize("seq", [2048, 4096])
+@pytest.mark.parametrize("first_page", [0, 3_000_000])
+def test_glm53_kv_window_is_bitwise_identical(seq, first_page, monkeypatch):
+    """Reading a pool above 2 GiB through its sub-2 GiB window changes no bit."""
+    kv, q_nope, q_rope, idx = _glm53_window_case(seq, first_page, 40_000, seed=seq)
+    sm_scale = 512**-0.5
+    windows = []
+    glm53_kv_window = tsm._glm53_kv_window
+
+    def record(*args):
+        windows.append(glm53_kv_window(*args))
+        return windows[-1]
+
+    monkeypatch.setattr(tsm, "_glm53_kv_window", record)
+    out, lse = triton_sparse_mla_fwd(
+        q_nope, q_rope, kv, idx.unsqueeze(1), sm_scale, return_lse=True
+    )
+    window, page_base = windows[-1]
+    assert page_base == first_page + int(idx[idx >= 0].min() - first_page)
+    assert window.ptr_range() <= 40_000 * 512
+    assert window.data_ptr() == kv.data_ptr() + page_base * 512
+
+    monkeypatch.setattr(tsm, "_KV_WINDOW_ON", False)
+    ref, ref_lse = triton_sparse_mla_fwd(
+        q_nope, q_rope, kv, idx.unsqueeze(1), sm_scale, return_lse=True
+    )
+    assert windows[-1] is None
+    assert torch.equal(out, ref)
+    assert torch.equal(lse, ref_lse)
+    assert torch.isfinite(out.float()).all()
+
+
+@pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 GLM-5.3 prefill only")
+def test_glm53_kv_window_falls_back():
+    kv, q_nope, q_rope, idx = _glm53_window_case(2048, 1_000_000, 4096)
+
+    def window(q_nope=q_nope, q_rope=q_rope, kv=kv, idx=idx, d_v=512, scaled=False):
+        return tsm._glm53_kv_window(q_nope, q_rope, kv, idx, d_v, scaled)
+
+    assert window() is not None
+    # below the measured row count
+    assert window(q_nope=q_nope[:2047], idx=idx[:2047]) is None
+    # a pool that already gets the buffer-op lowering
+    assert window(kv=kv[:2_000_000].clone()) is None
+    # a request spanning 2 GiB or more
+    wide = idx.clone()
+    wide[0, 0], wide[0, 1] = 0, _GLM53_WINDOW_POOL - 1
+    assert window(idx=wide) is None
+    # no key at all, and a page outside the pool
+    assert window(idx=torch.full_like(idx, -1)) is None
+    beyond = idx.clone()
+    beyond[0, 0] = _GLM53_WINDOW_POOL
+    assert window(idx=beyond) is None
+    # shapes outside the validated GLM-5.3 envelope: another top-k width, 64 heads
+    assert window(idx=idx[:, :2048].contiguous()) is None
+    assert window(q_nope=q_nope.repeat(1, 4, 1), q_rope=q_rope.repeat(1, 4, 1)) is None
+    assert window(scaled=True) is None
