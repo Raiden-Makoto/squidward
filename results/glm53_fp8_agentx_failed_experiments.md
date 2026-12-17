@@ -132,3 +132,76 @@ No gain over the per-GPU verify argmax alone. The bundle removes 24 launches per
 GPU cycle is the median time from one draft's start to the next one's; the verify tail runs from the end of the last MoE GEMM to the verify commit kernel. One concurrency 16 profile run per column, monokernel on (sgl-amd-mono#329 with the launch sort), acceptance length 3.6.
 
 Raw artifacts on `smci355-ccs-aus-m15-21` under `/data2/macui/glm53_fp8_stack`: `agentx_c16_profile_mono_sort_m15` (before), `agentx_c16_profile_mono_shard2_m15` (argmax alone), `agentx_c16_profile_bundle_1216_m15` (whole bundle).
+
+## A new MoE down GEMM for decode batches
+
+Not built: AITER's down GEMM already reads the experts' weights as fast as the new gate-up kernel does, so at most 0.1 to 0.2 ms of the 2.24 ms it takes per decode cycle at 8 requests is reachable.
+
+| Distinct experts in a 48-row batch | AITER down GEMM (us) | AITER down read rate (TB/s) | New gate-up kernel read rate (TB/s) |
+| ---: | ---: | ---: | ---: |
+| 64 | 25.6 | 5.25 | 5.74 |
+| 96 | 35.1 | 5.73 | 5.86 |
+| 130 | 45.5 | 5.99 | 6.08 |
+| 190 | 63.6 | 6.26 | 6.41 |
+
+Kernel-level CUDA-graph replays over 8 layers of weights on one MI355X. A torch reduction over 16 GB reads at 5.0 to 5.3 TB/s on the same GPU.
+
+Raw artifacts: `/data2/macui/glm53_fp8_stack/moe_tune/stair_48.log` and `gu_tune_1216.log` on `smci355-ccs-aus-m12-17`.
+
+## Fixed cost of the monokernel's wide layer launch (retuning its projection GEMMs)
+
+No single slow stage: the 75 us a KDA layer launch takes at 8 requests is six stages in sequence, each near what a standalone kernel costs. A sweep of the two projection GEMMs' tiles at 48 rows gains under 3 us a layer, 0.09 ms per decode cycle.
+
+| Stage of the launch at 8 requests (48 rows) | us |
+| --- | ---: |
+| Launch, attention mHC read and gate | 8.9 |
+| Previous MoE's all-reduce and mHC write-back | 7.4 to 8.5 |
+| Input projection GEMM (52.6 MB of weights: 8.8 us to read) | 14.4 |
+| KDA (conv, ring verify, gated norm) | 13.2 |
+| Output projection GEMM (16.8 MB of weights: 2.8 us to read) | 10.0 |
+| Cross-GPU reduce | 3.0 |
+| FFN mHC seam, gate and norm | 8.8 |
+| Router, top-8 and sort | 10.0 |
+
+| Projection | Current tile (us, cumulative) | Best of the sweep (us) | Configurations tried |
+| --- | ---: | ---: | ---: |
+| Input, `Gemm(128, 128, 2, 4, 4, 64, 4)` | 23.1 | 21.1 with `Gemm(64, 128, 2, 4, 4, 64, 4)` | 36 |
+| Output, `Gemm(64, 64, 2, 4, 4, 64, 6)` | 46.3 | 45.4 with `Gemm(64, 64, 2, 4, 2, 64, 6)` | 24 |
+
+The whole launch takes 61.1 / 63.9 / 69.6 / 75.4 / 85.8 / 94.2 us at 3 / 4 / 6 / 8 / 12 / 16 requests. Monokernel layer bench on 4 MI355X, sgl-amd-mono#329 head, stages cut off one by one in a scratch copy.
+
+Raw artifacts: `/tmp/macui_layer_bench_t1.log`, `macui_layer_split.log`, `macui_layer_cut.log`, `macui_sweep_inproj_8.log` and `macui_sweep_oproj_8.log` in the `macui-glm53-fp8-agentx` container on `smci355-ccs-aus-m12-17`.
+
+## Fusing the DSA attention layers' launches inside verify
+
+Not built: the monokernel already has a fully fused DSA layer launch (up to 16 rows), and at the context lengths AgentX serves it is no faster than SGLang's separate launches.
+
+| One DSA layer for 2 requests (12 rows), MoE included | us |
+| --- | ---: |
+| SGLang's separate launches, as served at concurrency 16 | 232.8 |
+| Monokernel fused launch, context position 2,047 | 175.3 |
+| Monokernel fused launch, context position 150,000 | 226.6 |
+| Monokernel fused launch, context position 600,000 | 258.0 |
+
+At 8 requests each of the 11 DSA layers takes 189 us (16 SGLang launches of 140 us between two monokernel seam launches), 2.08 ms per decode cycle.
+
+Raw artifacts: `agentx_c16_profile_fp8head_1217_m12` under `/data2/macui/glm53_fp8_stack` on `smci355-ccs-aus-m12-17`; the fused launch from the monokernel's layer timing bench at sgl-amd-mono#329 head.
+
+## Draft top-1 token on vocab shards
+
+Not built: at the draft's 8 rows the logits all-gather, cast and argmax take 29.8 us a step, and the shard exchange would save at most about 8 us of it, under 0.04 ms per decode cycle. It would also apply only with rejection sampling off.
+
+Raw artifacts: `agentx_c16_profile_fp8head_1217_m12` under `/data2/macui/glm53_fp8_stack` on `smci355-ccs-aus-m12-17`.
+
+## INT8 draft LM head
+
+Not built: it was a fix for an acceptance loss of the FP8 draft LM head that three GSM8K passes per variant did not show.
+
+| Draft LM head | Acceptance length, passes 1 / 2 / 3 | GSM8K score, passes 1 / 2 / 3 |
+| --- | --- | --- |
+| BF16 | 3.84 / 3.82 / 3.73 | 97.57% / 97.04% / 97.50% |
+| FP8 | 3.83 / 3.78 / 3.83 | 97.12% / 97.57% / 97.27% |
+
+Acceptance length is weighted by the number of running requests. On the checkpoint's LM-head weights the logit error is 3.5% of the logit spread for FP8 weights and activations and 0.9% for INT8 weights with BF16 activations.
+
+Raw artifacts: `gsm8k_head3_bf16_1217` and `gsm8k_head3_fp8_1217` under `/data2/macui/glm53_fp8_stack` on `smci355-ccs-aus-m12-17`.
