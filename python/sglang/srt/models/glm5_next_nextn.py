@@ -163,9 +163,14 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
         self._refresh_fp8_lm_head()
 
     def _refresh_fp8_lm_head(self):
-        # The draft's lm_head stays at the checkpoint's bf16: an FP8 copy lowers the
-        # draft's precision below what the checkpoint ships.
-        return
+        weight = self.lm_head.weight
+        if (
+            _is_gfx95
+            and envs.SGLANG_USE_AITER.get()
+            and weight.dim() == 2
+            and weight.dtype == torch.bfloat16
+        ):
+            self.logits_processor.set_fp8_lm_head(weight)
 
 
 EntryClass = [Glm5NextForConditionalGenerationNextN]
