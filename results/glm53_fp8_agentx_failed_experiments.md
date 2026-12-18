@@ -392,3 +392,20 @@ The merged kernel is a Triton GEMM over 4,096 input features with fp32 accumulat
 The same prototype for the two projections of the query latent (attention `q_b` and the indexer's `wq_b`, 4,096 BF16 columns each) takes 10.7 us against 7.8 + 7.6 = 15.4 us today, 4.7 us a layer or 0.05 ms per decode cycle; not built into the model.
 
 Raw artifacts: `/tmp/macui_argmax_tests/bench_xproj.py` in the `macui-glm53-fp8-agentx` container on `smci355-ccs-aus-m12-17`; serving times from `agentx_c16_profile_topksplit_1217_m12` under `/data2/macui/glm53_fp8_stack`.
+
+## One kernel for the sparse-attention reduce and the value absorb that follows it
+
+No gain: a fused kernel is slower than the two launches at every verify size up to 12 requests.
+
+| Verify rows (splits) | Reduce + absorb, two launches (us) | One fused kernel (us) |
+| ---: | ---: | ---: |
+| 8 (16) | 12.2 | 12.7 |
+| 12 (16) | 11.9 | 12.7 |
+| 24 (8) | 12.1 | 13.1 |
+| 48 (4) | 12.6 | 13.5 |
+| 72 (8) | 17.5 | 26.8 |
+| 96 (2) | 15.6 | 10.8 |
+
+Every absorb block has to combine the split partials itself, so the fused kernel reads them once per output block where the reduce reads them once. Best of 24 tile and warp settings, replayed from a CUDA graph on one MI355X: 16 heads, 512-wide attention output, 256-wide value head.
+
+Raw artifacts: `/tmp/macui_argmax_tests/bench_reduce_absorb.py` in the `macui-glm53-fp8-agentx` container on `smci355-ccs-aus-m12-17`.
