@@ -20,6 +20,9 @@
 #   --server-arg "<args>"  appended to the server command (repeatable)
 #   --env K=V              exported before launch (repeatable)
 #   --expect "<regex>=<n>" server.log must hold exactly n lines matching regex (repeatable)
+#   --compare-to <run>     an earlier run under <out-root> this one will be compared with: the
+#                          run is INVALID unless its requests arrived the same way, window by
+#                          window (agentx_arrivals.py). Always pass it for an A/B.
 #   --profile              capture torch-profiler decode traces (3 steps each) from +300 s to
 #                          +900 s of the measured phase into <run>/torch_profile, then stop.
 #                          A profile run produces traces, not an end-to-end result.
@@ -124,7 +127,7 @@ ACTIVATION_LINES=(
 # ---- arguments -------------------------------------------------------------------
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 NAME=""; CONC=""; MONO=""; SRC=""; GPUS="0,1,2,3"; DURATION=3600
-OUT_ROOT="/data2/macui/glm53_fp8_stack"; DRY_RUN=0; PROFILE=0
+OUT_ROOT="/data2/macui/glm53_fp8_stack"; DRY_RUN=0; PROFILE=0; COMPARE_TO=""
 declare -a SERVER_ARGS=() EXTRA_ENV=() EXPECT=()
 
 usage() { sed -n '2,34p' "$0"; exit 1; }
@@ -140,6 +143,7 @@ while [[ $# -gt 0 ]]; do
         --server-arg) SERVER_ARGS+=("$2"); shift 2 ;;
         --env)        EXTRA_ENV+=("$2"); shift 2 ;;
         --expect)     EXPECT+=("$2"); shift 2 ;;
+        --compare-to) COMPARE_TO="$2"; shift 2 ;;
         --profile)    PROFILE=1; shift ;;
         --dry-run)    DRY_RUN=1; shift ;;
         -h|--help)    usage ;;
@@ -153,6 +157,7 @@ now() { date -u +%H:%M:%SZ; }
 [ -n "$NAME" ] || die "--name is required"
 case "$CONC" in 16|32|48) ;; *) die "--conc must be 16, 32 or 48 (the concurrencies this recipe is validated at)" ;; esac
 [[ "$DURATION" =~ ^[0-9]+$ ]] || die "--duration must be an integer"
+[ -z "$COMPARE_TO" ] || [ -f "$OUT_ROOT/$COMPARE_TO/aiperf_artifacts/profile_export.jsonl" ] || die "--compare-to: no client records under $OUT_ROOT/$COMPARE_TO"
 [ "$(echo "$GPUS" | tr ',' '\n' | grep -c .)" = "$TP" ] || die "--gpus must name $TP GPUs"
 for kv in "${EXPECT[@]:-}"; do [ -z "$kv" ] || [[ "$kv" =~ =[0-9]+$ ]] || die "--expect must be <regex>=<n>, got '$kv'"; done
 
@@ -431,6 +436,16 @@ if [ "$PROFILE" = 1 ]; then
     grep -q '^profile: [1-9]' "$RUN_DIR/summary.txt" || PROBLEMS+=("no profile traces")
 else
     grep -q '^result: P90' "$RUN_DIR/summary.txt" || PROBLEMS+=("no result JSON")
+fi
+if [ "$PROFILE" != 1 ]; then
+    # A closed-loop replay is comparable to another run only if the load arrived
+    # the same way (agentx_arrivals.py); without --compare-to the pattern is recorded.
+    if [ -n "$COMPARE_TO" ]; then
+        python3 "$HERE/agentx_arrivals.py" "$RUN_DIR" "$OUT_ROOT/$COMPARE_TO" | tee -a "$RUN_DIR/summary.txt"
+        [ "${PIPESTATUS[0]}" = 0 ] || PROBLEMS+=("not comparable to $COMPARE_TO: the load arrived differently")
+    else
+        python3 "$HERE/agentx_arrivals.py" "$RUN_DIR" | tee -a "$RUN_DIR/summary.txt"
+    fi
 fi
 for kv in "${EXPECT[@]:-}"; do
     [ -n "$kv" ] || continue
