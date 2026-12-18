@@ -28,8 +28,8 @@ register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
 KPOOL, TOPK = 4, 2048
 GROUP_TOPK = TOPK // KPOOL
 PAGE_BASE = 1000
-# split_floor_kpool: 57344 pooled keys up to 8 rows, 61440 up to 16, 73728 up to 32
-SPLIT_FLOORS = {6: 57344, 12: 61440, 24: 73728}
+# split_floor_kpool: 9 to 16 rows split above 61440 pooled keys, 17 to 32 above 73728
+SPLIT_FLOORS = {12: 61440, 18: 73728, 24: 73728}
 
 
 def _topk(scores, token_lens, plan=None):
@@ -121,12 +121,14 @@ class TestDsaKpoolTopkV2SplitGfx950(CustomTestCase):
                 self._assert_rows(_topk(scores, tokens), scores, tokens)
 
     @torch.no_grad()
-    def test_rows_past_32_keep_one_block_per_row(self):
+    def test_few_and_many_rows_keep_one_block_per_row(self):
         torch.manual_seed(2)
-        rows, pools = 36, 150_000
-        tokens = [pools * KPOOL] * rows
-        scores = self._scores(rows, pools, False)
-        self._assert_rows(_topk(scores, tokens), scores, tokens)
+        pools = 150_000
+        for rows in (1, 6, 8, 36):
+            with self.subTest(rows=rows):
+                tokens = [pools * KPOOL + r % KPOOL for r in range(rows)]
+                scores = self._scores(rows, pools, rows == 6)
+                self._assert_rows(_topk(scores, tokens), scores, tokens)
 
     @torch.no_grad()
     def test_graph_replay_moves_rows_across_the_floor(self):

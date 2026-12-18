@@ -982,11 +982,12 @@ inline constexpr uint32_t split_floor(uint32_t batch_size) {
 }
 
 /// split_floor for KPOOL rows (pooled keys): the staged expansion to tokens makes
-/// the split's epilogue dearer, so a row has to be longer to pay for it, and past
-/// 32 rows one block per row stays ahead up to 512K tokens. Measured on MI355X
-/// from a CUDA graph, top-512 pools of 4 tokens (GLM-5.3-Flash).
+/// the split's epilogue dearer, so a row has to be longer to pay for it. Up to 8
+/// rows and past 32 one block per row stays: served from a CUDA graph as wide as
+/// a 1M-token context, the extra launch cost those batches more than their long
+/// rows gave back. Measured on MI355X, top-512 pools of 4 tokens (GLM-5.3-Flash).
 inline constexpr uint32_t split_floor_kpool(uint32_t batch_size) {
-  return batch_size <= 8 ? 57344 : batch_size <= 16 ? 61440 : batch_size <= 32 ? 73728 : UINT32_MAX;
+  return batch_size <= 8 ? UINT32_MAX : batch_size <= 16 ? 61440 : batch_size <= 32 ? 73728 : UINT32_MAX;
 }
 
 /// A cache line each: rows reserve their output slots with atomics on these,
