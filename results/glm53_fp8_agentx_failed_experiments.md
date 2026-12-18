@@ -331,3 +331,18 @@ Nothing to gain: at decode and verify row counts the kernels take the same time 
 Eager calls on one MI355X (launch overhead included), FP8 KV, 16 heads, real 2,051-wide index rows. Prefill index scoring is not exposed either: it reads a gathered prefix buffer, not the pool.
 
 Raw artifacts: `/tmp/macui_argmax_tests/bench_dec_pool.py` in the `macui-glm53-fp8-agentx` container on `smci355-ccs-aus-m12-17`.
+
+## Lighter all-gather for the index top-k rows shared across ranks (#52764)
+
+Nothing to gain: the 16.5–35 us the all-gather shows per DSA layer is time spent waiting for the slowest rank's scoring and top-k, not the gather.
+
+| At 8 requests, per DSA layer (us) | Rank 0 | Rank 1 | Rank 2 | Rank 3 |
+| --- | ---: | ---: | ---: | ---: |
+| Scoring | 13.5 | 14.1 | 8.1 | 9.5 |
+| Top-k | 26.1 | 27.5 | 15.4 | 18.0 |
+| All-gather, waiting included | 18.5 | 16.5 | 34.7 | 30.5 |
+| Sum | 58.1 | 58.0 | 58.2 | 58.0 |
+
+Matched across the four rank traces (198 layer launches of 18 verify steps), the all-gather on the last rank to arrive takes 6.3 us (median 6.3, p10 6.1, p90 6.7), in line with the 5.5 us #52764 measured standalone. The time went to the slowest rank's top-k instead, which the split-row top-k for K-pool rows addresses.
+
+AgentX concurrency 16 profile on GPUs 0-3 of `smci355-ccs-aus-m12-17`. Raw artifacts: `agentx_c16_profile_kvwin2_1217_m12/torch_profile` under `/data2/macui/glm53_fp8_stack`.
