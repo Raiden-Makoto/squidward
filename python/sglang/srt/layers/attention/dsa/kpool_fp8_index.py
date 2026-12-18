@@ -1704,6 +1704,7 @@ def _scatter_kpool_tail_updates_kernel(
 def _rotate_quant_query_head(
     i,
     q_ptr,
+    q_stride_0,
     q_fp8_ptr,
     q_scale_ptr,
     head_w_ptr,
@@ -1718,7 +1719,10 @@ def _rotate_quant_query_head(
 ):
     # act_quant(rotate_activation(q)) and the head-gate scaling of query head i
     # (token row i // Q_HEADS).
-    x = tl.load(q_ptr + i * HEAD_DIM + offs).to(tl.float32)
+    # The query rows may be a column slice of a wider GEMM output.
+    x = tl.load(
+        q_ptr + (i // Q_HEADS) * q_stride_0 + (i % Q_HEADS) * HEAD_DIM + offs
+    ).to(tl.float32)
     quantized, scale = _hadamard_quantize_fp8(x, 1.0, ROUND_SCALE)
     tl.store(q_fp8_ptr + i * HEAD_DIM + offs, quantized)
     tl.store(q_scale_ptr + i, scale)
@@ -1752,6 +1756,7 @@ def _kpool_write_tail_and_maybe_compress_kernel(
     key_ln_eps,
     num_write_programs,
     q_ptr,
+    q_stride_0,
     q_fp8_ptr,
     q_scale_ptr,
     head_w_ptr,
@@ -1784,6 +1789,7 @@ def _kpool_write_tail_and_maybe_compress_kernel(
             _rotate_quant_query_head(
                 b - num_write_programs,
                 q_ptr,
+                q_stride_0,
                 q_fp8_ptr,
                 q_scale_ptr,
                 head_w_ptr,
@@ -1931,12 +1937,14 @@ def kpool_write_tail_and_maybe_compress(
     q_rows = q_heads = 0
     if query is not None:
         assert query.dim() == 3 and query.shape[2] == INDEX_HEAD_DIM
-        assert query.dtype == torch.bfloat16 and query.is_contiguous()
+        assert query.dtype == torch.bfloat16
+        # rows of contiguous heads; the rows may be a slice of a wider GEMM output
+        assert query.stride(1) == INDEX_HEAD_DIM and query.stride(2) == 1
         assert head_weights.shape == query.shape[:2]
         assert head_weights.dtype == torch.float32 and head_weights.stride(1) == 1
         q_rows, q_heads = query.shape[:2]
         q_out = (
-            torch.empty_like(query, dtype=torch.float8_e4m3fn),
+            query.new_empty(query.shape, dtype=torch.float8_e4m3fn),
             query.new_empty(q_rows, q_heads, 1, dtype=torch.float32),
             query.new_empty(q_rows, q_heads, 1, dtype=torch.float32),
         )
@@ -1971,10 +1979,11 @@ def kpool_write_tail_and_maybe_compress(
     ln_w, ln_b, ln_eps = key_norm if key_norm is not None else (key, key, 0.0)
     if q_out is not None:
         q_fp8, q_scale, weights = q_out
-        q_args = (query, q_fp8, q_scale, head_weights, weights, head_weights.stride(0))
+        q_args = (query, query.stride(0), q_fp8, q_scale, head_weights, weights)
+        q_args += (head_weights.stride(0),)
     else:
         q_heads = 1
-        q_args = (key,) * 5 + (0,)
+        q_args = (key, 0) + (key,) * 4 + (0,)
     _kpool_write_tail_and_maybe_compress_kernel[(bs + q_rows * q_heads,)](
         key,
         score,

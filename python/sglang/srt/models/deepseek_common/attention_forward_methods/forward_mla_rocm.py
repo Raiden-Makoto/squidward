@@ -40,7 +40,10 @@ from sglang.srt.layers.quantization.fp8_utils import (
     view_aiter_fused_rms_transposed_fp8_scale_tuple,
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
-from sglang.srt.layers.quantization.unquant_hip import a16w16_linear
+from sglang.srt.layers.quantization.unquant_hip import (
+    a16w16_linear,
+    a16w16_stacked,
+)
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.layers.rotary_embedding.rope_variant import (
     DeepseekScalingRotaryEmbedding,
@@ -300,6 +303,41 @@ def _absorb_weight_bf16(w: torch.Tensor, w_scale) -> torch.Tensor:
     ):
         return w
     return w.to(torch.bfloat16) * w_scale
+
+
+# Verify rows up to which one stacked GEMM beat the two it replaces on MI355X
+# (GLM-5.3-Flash TP4: 1,536 -> 4,096 + 4,096, 1 to 96 rows, 2.4-6.6 us a layer).
+_STACKED_Q_PROJ_MAX_ROWS = 96
+
+
+def _stacked_q_b_wq_b(
+    attn: DeepseekV2AttentionMLA,
+    q_lora: torch.Tensor,
+    forward_batch: ForwardBatch,
+    prev_topk_indices: Optional[torch.Tensor],
+) -> Optional[torch.Tensor]:
+    """``q_lora @ [q_b | indexer wq_b].T`` in one launch for target verify, or None.
+
+    The model stacks the two weights at load (``q_b_wq_b_weight``) where both are
+    bf16 with the same row count. The stacked GEMM is bitwise equal to the two
+    separate ones (``a16w16_stacked``), so the only gates are where it was
+    measured and where the indexer takes the columns: target verify on the
+    stacked x projection, with the indexer running this layer and no LoRA on
+    either weight.
+    """
+    weight = attn.__dict__.get("q_b_wq_b_weight")
+    if (
+        weight is None
+        or not forward_batch.forward_mode.is_target_verify()
+        or q_lora.dim() != 2
+        or q_lora.shape[0] > _STACKED_Q_PROJ_MAX_ROWS
+        or not attn.should_run_indexer(prev_topk_indices)
+        or not attn.indexer._use_fused_x_proj()
+        or getattr(attn.q_b_proj, "set_lora", False)
+        or getattr(attn.indexer.wq_b, "set_lora", False)
+    ):
+        return None
+    return a16w16_stacked(q_lora, weight, weight.shape[0] // 2)
 
 
 def rocm_absorb_q_bmm(
@@ -902,7 +940,20 @@ class DeepseekMLARocmForwardMixin:
                 current_stream.wait_stream(self.alt_stream)
             else:
                 k_nope = k_nope.unsqueeze(1)
-                if q_replicate_active:
+                stacked_q = None
+                if not q_replicate_active and q is q_lora:
+                    stacked_q = _stacked_q_b_wq_b(
+                        self, q, forward_batch, prev_topk_indices
+                    )
+                if stacked_q is not None:
+                    # [q_b | indexer wq_b] in one GEMM: the attention takes its
+                    # columns and the indexer is handed the rest for this call.
+                    q_b_cols = self.q_b_proj.weight.shape[0]
+                    q = stacked_q[:, :q_b_cols].unflatten(
+                        -1, (self.num_local_heads, self.qk_head_dim)
+                    )
+                    self.indexer.__dict__["_stacked_wq_b_out"] = stacked_q[:, q_b_cols:]
+                elif q_replicate_active:
                     q = a16w16_linear(q, self.q_b_proj_qrep_weight).view(
                         -1,
                         self.num_local_heads * self.dcp_size,
@@ -913,13 +964,17 @@ class DeepseekMLARocmForwardMixin:
 
                 if q_lora is not None:
                     if self.should_run_indexer(prev_topk_indices):
-                        topk_indices = self.indexer(
-                            x=hidden_states,
-                            q_lora=q_lora,
-                            positions=positions,
-                            forward_batch=forward_batch,
-                            layer_id=self.layer_id,
-                        )
+                        try:
+                            topk_indices = self.indexer(
+                                x=hidden_states,
+                                q_lora=q_lora,
+                                positions=positions,
+                                forward_batch=forward_batch,
+                                layer_id=self.layer_id,
+                            )
+                        finally:
+                            # never leak a hand-off into a later forward
+                            self.indexer.__dict__.pop("_stacked_wq_b_out", None)
                     else:
                         topk_indices = maybe_capture_indexer_topk(
                             self.layer_id, prev_topk_indices

@@ -231,6 +231,109 @@ class TestKPoolFusedXProj(CustomTestCase):
         self.assertTrue(torch.equal(got[2][0, slots], score_slice.bfloat16()))
 
     @torch.no_grad()
+    def test_stacked_q_projection_is_bitwise_identical(self):
+        """[q_b | wq_b] as one GEMM over the q latent: GLM-5.3-Flash TP4's shapes."""
+        from aiter.tuned_gemm import tgemm
+
+        from sglang.srt.layers.quantization.unquant_hip import a16w16_stacked
+
+        q_lora_rank, cols = 1536, N_HEADS * INDEX_HEAD_DIM
+        q_b, wq_b = _bf16_weight(cols, q_lora_rank), _bf16_weight(cols, q_lora_rank)
+        stacked = torch.cat([q_b, wq_b])
+        # every verify size of 1 to 16 requests, and rows off the 6-row grid
+        for rows in (1, 2, 6, 8, 12, 18, 24, 30, 36, 42, 48, 54, 60, 72, 84, 96):
+            with self.subTest(rows=rows):
+                q_lora = torch.randn(rows, q_lora_rank, device="cuda").bfloat16()
+                out = a16w16_stacked(q_lora, stacked, cols)
+                self.assertIsNotNone(out)
+                self.assertEqual(out.shape, (rows, 2 * cols))
+                want_q = tgemm.mm(q_lora, q_b, otype=torch.bfloat16)
+                want_idx = tgemm.mm(q_lora, wq_b, otype=torch.bfloat16)
+                self.assertTrue(torch.equal(out[:, :cols], want_q))
+                self.assertTrue(torch.equal(out[:, cols:], want_idx))
+
+    @torch.no_grad()
+    def test_stacked_q_projection_falls_back(self):
+        from sglang.srt.layers.quantization.unquant_hip import a16w16_stacked
+
+        q_lora_rank, cols = 1536, N_HEADS * INDEX_HEAD_DIM
+        stacked = _bf16_weight(2 * cols, q_lora_rank)
+        q_lora = torch.randn(TOKENS, q_lora_rank, device="cuda").bfloat16()
+        self.assertIsNotNone(a16w16_stacked(q_lora, stacked, cols))
+        # a part the table has no kernel for, a ragged stack, another dtype
+        self.assertIsNone(a16w16_stacked(q_lora, stacked[: 2 * 1000], 1000))
+        self.assertIsNone(a16w16_stacked(q_lora, stacked[: 2 * cols - 1], cols))
+        self.assertIsNone(a16w16_stacked(q_lora.float(), stacked, cols))
+        self.assertIsNone(a16w16_stacked(q_lora[:0], stacked, cols))
+
+    @torch.no_grad()
+    def test_attention_stacks_only_for_target_verify(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.models.deepseek_common.attention_forward_methods import (
+            forward_mla_rocm,
+        )
+
+        q_lora_rank, cols = 1536, N_HEADS * INDEX_HEAD_DIM
+        q_b, wq_b = _bf16_weight(cols, q_lora_rank), _bf16_weight(cols, q_lora_rank)
+        indexer = SimpleNamespace(wq_b=_Linear(wq_b), _use_fused_x_proj=lambda: True)
+        attn = SimpleNamespace(
+            q_b_wq_b_weight=torch.cat([q_b, wq_b]),
+            q_b_proj=_Linear(q_b),
+            indexer=indexer,
+            should_run_indexer=lambda prev: prev is None,
+        )
+        verify = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+        q_lora = torch.randn(48, q_lora_rank, device="cuda").bfloat16()
+        stack = forward_mla_rocm._stacked_q_b_wq_b
+
+        out = stack(attn, q_lora, verify, None)
+        self.assertEqual(out.shape, (48, 2 * cols))
+
+        for mode in (
+            ForwardMode.DECODE,
+            ForwardMode.EXTEND,
+            ForwardMode.DRAFT_EXTEND_V2,
+        ):
+            batch = SimpleNamespace(forward_mode=mode)
+            self.assertIsNone(stack(attn, q_lora, batch, None))
+        # past the measured rows, the indexer skipped, the indexer off its stacked
+        # x projection, a LoRA adapter on either weight, no stack at all
+        wide = torch.randn(102, q_lora_rank, device="cuda").bfloat16()
+        self.assertIsNone(stack(attn, wide, verify, None))
+        self.assertIsNone(stack(attn, q_lora, verify, torch.zeros(1)))
+        indexer._use_fused_x_proj = lambda: False
+        self.assertIsNone(stack(attn, q_lora, verify, None))
+        indexer._use_fused_x_proj = lambda: True
+        attn.q_b_proj = _LoRALinear(q_b, torch.zeros_like(q_b))
+        self.assertIsNone(stack(attn, q_lora, verify, None))
+        attn.q_b_proj = _Linear(q_b)
+        indexer.wq_b = _LoRALinear(wq_b, torch.zeros_like(wq_b))
+        self.assertIsNone(stack(attn, q_lora, verify, None))
+        indexer.wq_b = _Linear(wq_b)
+        del attn.q_b_wq_b_weight
+        self.assertIsNone(stack(attn, q_lora, verify, None))
+
+    @torch.no_grad()
+    def test_indexer_takes_the_stacked_query_once(self):
+        indexer = _indexer()
+        indexer.fuse_x_projections()
+        x = torch.randn(TOKENS, HIDDEN, device="cuda").bfloat16()
+        q_lora = torch.randn(TOKENS, Q_LORA, device="cuda").bfloat16()
+        want = indexer._get_q_k_fused_x_proj(q_lora, x, norm_and_rotate=False)
+
+        cols = N_HEADS * INDEX_HEAD_DIM
+        wide = torch.randn(TOKENS, 2 * cols, device="cuda", dtype=torch.bfloat16)
+        wide[:, cols:] = indexer.wq_b(q_lora)[0]
+        indexer.__dict__["_stacked_wq_b_out"] = wide[:, cols:]
+        got = indexer._get_q_k_fused_x_proj(q_lora, x, norm_and_rotate=False)
+        self.assertNotIn("_stacked_wq_b_out", indexer.__dict__)
+        for a, b in zip(got, want):
+            self.assertTrue(torch.equal(a, b))
+        self.assertEqual(got[0].shape, (TOKENS, N_HEADS, INDEX_HEAD_DIM))
+
+    @torch.no_grad()
     def test_tail_write_with_key_norm_and_query_quant(self):
         from sglang.kernels.ops.attention.fla.layernorm_gated import _layer_norm_fwd
         from sglang.kernels.ops.quantization.act_quant_tilelang import act_quant
@@ -331,6 +434,26 @@ class TestKPoolFusedXProj(CustomTestCase):
                 )
                 self.assertTrue(torch.equal(q_scale, want_s))
                 self.assertTrue(torch.equal(weights, want_w))
+
+                # the query as the right-hand columns of a wider GEMM output
+                wide = torch.randn(
+                    rows, 2 * N_HEADS * d, device="cuda", dtype=torch.bfloat16
+                )
+                wide[:, N_HEADS * d :] = query.flatten(1)
+                sliced = wide[:, N_HEADS * d :].unflatten(-1, (N_HEADS, d))
+                self.assertFalse(sliced.is_contiguous())
+                got_s, q_out_s = run(
+                    proj[:, :d],
+                    key_norm=key_norm,
+                    query=sliced,
+                    head_weights=proj[:, 2 * d :],
+                    head_scale=head_scale,
+                    softmax_scale=softmax_scale,
+                )
+                for a, b in zip(got_s + q_out_s, got + (q_fp8, q_scale, weights)):
+                    self.assertTrue(
+                        torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+                    )
 
 
 if __name__ == "__main__":

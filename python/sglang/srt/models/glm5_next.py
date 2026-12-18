@@ -212,6 +212,37 @@ def _dsa_qproj_to_bf16(model: nn.Module) -> None:
         torch.cuda.empty_cache()
 
 
+def _stack_dsa_q_projections(model: nn.Module) -> None:
+    """Stack each DSA layer's bf16 q_b with its indexer's wq_b (``q_b_wq_b_weight``):
+    both project the same q latent, and target verify then runs them as one GEMM
+    (forward_mla_rocm._stacked_q_b_wq_b) instead of two launches.
+
+    Only where the two have the same shape, which at GLM-5.3-Flash's 4,096 index
+    columns is TP4. An existing stack is refreshed in place, since captured CUDA
+    graphs keep reading its address."""
+    if not envs.SGLANG_ROCM_DSA_STACKED_Q_PROJ.get():
+        return
+    for module in model.modules():
+        q_b = getattr(getattr(module, "q_b_proj", None), "weight", None)
+        wq_b = getattr(
+            getattr(getattr(module, "indexer", None), "wq_b", None), "weight", None
+        )
+        if (
+            q_b is None
+            or wq_b is None
+            or q_b.dtype != torch.bfloat16
+            or wq_b.dtype != torch.bfloat16
+            or q_b.shape != wq_b.shape
+            or type(module.q_b_proj.quant_method) is not UnquantizedLinearMethod
+        ):
+            continue
+        stacked = module.__dict__.get("q_b_wq_b_weight")
+        if stacked is None:
+            module.__dict__["q_b_wq_b_weight"] = torch.cat([q_b.data, wq_b.data])
+        else:
+            torch.cat([q_b.data, wq_b.data], out=stacked)
+
+
 # Matches deepseek_v4_mhc.MHC_POST_MULT_VALUE; the fused and unfused boundaries
 # must agree on it.
 _MHC_POST_MULT_VALUE = 2.0
@@ -2435,6 +2466,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
             )
         if _use_aiter_gfx95 and isinstance(self, nn.Module):
             _dsa_qproj_to_bf16(self)
+            if not is_nextn:
+                _stack_dsa_q_projections(self)
 
     def post_load_weights(self, is_nextn: bool = False, weight_names=None):
         if self.encoder_only:
@@ -2446,6 +2479,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
         # call only this.
         if _use_aiter_gfx95:
             _dsa_qproj_to_bf16(self)
+            if not is_nextn:
+                _stack_dsa_q_projections(self)
         if not is_nextn:
             self._prepare_fused_decode_layers()
 

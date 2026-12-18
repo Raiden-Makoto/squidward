@@ -150,3 +150,62 @@ def a16w16_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     q-replicate q_b (a16w16_tgemm is ~2x F.linear there on MI350X at M=8)."""
     out = a16w16_tgemm(x, weight)
     return torch.nn.functional.linear(x, weight) if out is None else out
+
+
+def a16w16_stacked(
+    x: torch.Tensor, weight: torch.Tensor, part_rows: int
+) -> Optional[torch.Tensor]:
+    """``x @ weight.T`` for bf16 weights of ``part_rows`` rows each stacked into one
+    ``weight``, in a single launch of the kernel AITER's tuned table picks for one part.
+
+    Each output column is the same dot product, accumulated in the same order, as
+    when the parts run as separate GEMMs, so the result is bitwise equal to theirs
+    with one launch fewer per extra part. None when the table holds no Triton or
+    FlyDSL kernel for a part at this row count, or the operands do not fit it.
+    """
+    if not (
+        _use_aiter
+        and _is_gfx95
+        and x.dim() == 2
+        and x.dtype == weight.dtype == torch.bfloat16
+        and x.shape[1] == weight.shape[1]
+        and x.shape[0] > 0
+        and weight.shape[0] % part_rows == 0
+        and weight.is_contiguous()
+    ):
+        return None
+    m, k = x.shape
+    if prefer_hipblaslt(m, part_rows, k):
+        return None
+    from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config
+
+    tuned = get_GEMM_A16W16_tuned_config(
+        m, part_rows, k, False, str(torch.bfloat16), str(torch.bfloat16)
+    )
+    if tuned is None:
+        return None
+    out = x.new_empty((m, weight.shape[0]))
+    if tuned["libtype"] == "triton":
+        from aiter.ops.triton.gemm.basic import gemm_a16w16 as triton_gemm
+
+        # the tile the table's Triton entry runs a single part with
+        config, _ = triton_gemm._get_triton_config(m, part_rows, k)
+        triton_gemm.gemm_a16w16(x, weight, dtype=torch.bfloat16, y=out, config=config)
+        return out
+    if tuned["libtype"] == "flydsl" and _dma_aligned(x) and _dma_aligned(weight):
+        launch = _a16w16_flydsl_launch(m, part_rows, k)
+        if launch is None:
+            return None
+        from aiter.ops.flydsl.kernels.gemm_a16w16_gfx950 import gemm_a16w16
+
+        gemm_a16w16(
+            x,
+            weight.t(),
+            out=out,
+            user_kwargs=launch,
+            stream=torch.cuda.current_stream(x.device),
+            layout="nt",
+            out_dtype=out.dtype,
+        )
+        return out
+    return None

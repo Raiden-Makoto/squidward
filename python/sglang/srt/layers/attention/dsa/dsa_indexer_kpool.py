@@ -396,8 +396,12 @@ class IndexerKPool(MultiPlatformOp):
 
         d = self.head_dim
         proj = torch.mm(x, self.x_proj_weight.t(), out_dtype=torch.float32)
-        query, _ = self.wq_b(q_lora)
-        query = rearrange(query, "l (h d) -> l h d", d=d)
+        # The attention may have run wq_b stacked with its own q_b (one GEMM over
+        # q_lora); it hands the [l, h * d] columns in for this call only.
+        query = self.__dict__.pop("_stacked_wq_b_out", None)
+        if query is None:
+            query, _ = self.wq_b(q_lora)
+        query = query.unflatten(-1, (-1, d))
         if not norm_and_rotate:
             return query, proj[:, :d], proj[:, d : 2 * d], proj[:, 2 * d :]
         key = torch.empty(x.shape[0], d, dtype=torch.bfloat16, device=x.device)
