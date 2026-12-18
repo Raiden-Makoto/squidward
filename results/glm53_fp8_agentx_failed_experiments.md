@@ -378,3 +378,17 @@ At most 7 us per decode cycle: the fold takes 87 us at 8 requests in serving (ab
 All 34 KDA layers in one launch replayed from a CUDA graph on one MI355X: 16 value heads, 64 x 128 fp32 state per head, 2 to 6 accepted tokens per request; every tile width gives the same bits.
 
 Raw artifacts: `/tmp/macui_argmax_tests/bench_fold.py` in the `macui-glm53-fp8-agentx` container on `smci355-ccs-aus-m12-17`; serving times from `agentx_c16_profile_topksplit_1217_m12` under `/data2/macui/glm53_fp8_stack`.
+
+## One GEMM for the two projections of the hidden state in a DSA layer ([q_a | kv_a] with the indexer's [wk | gate | head weights])
+
+No gain: a merged kernel takes as long as the two launches it replaces.
+
+| Verify rows | Today: AITER BF16 GEMM + hipBLASLt (us) | One merged kernel, 2,048 BF16 + 288 FP32 columns (us) |
+| ---: | ---: | ---: |
+| 48 | 7.6 + 8.4 = 16.0 | 16.0 |
+
+The merged kernel is a Triton GEMM over 4,096 input features with fp32 accumulation, best of 27 tile and warp settings (11.2 / 14.1 / 20.5 us at 12 / 24 / 96 rows). AITER's tuned GEMM does the 2,048 BF16 columns alone in 7.6 us, and it cannot write the indexer's FP32 columns. Today's times are from the served concurrency 16 profile; the merged kernel is replayed from a CUDA graph on one MI355X.
+
+The same prototype for the two projections of the query latent (attention `q_b` and the indexer's `wq_b`, 4,096 BF16 columns each) takes 10.7 us against 7.8 + 7.6 = 15.4 us today, 4.7 us a layer or 0.05 ms per decode cycle; not built into the model.
+
+Raw artifacts: `/tmp/macui_argmax_tests/bench_xproj.py` in the `macui-glm53-fp8-agentx` container on `smci355-ccs-aus-m12-17`; serving times from `agentx_c16_profile_topksplit_1217_m12` under `/data2/macui/glm53_fp8_stack`.
