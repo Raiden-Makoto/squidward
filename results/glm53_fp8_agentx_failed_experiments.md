@@ -346,3 +346,35 @@ Nothing to gain: the 16.5–35 us the all-gather shows per DSA layer is time spe
 Matched across the four rank traces (198 layer launches of 18 verify steps), the all-gather on the last rank to arrive takes 6.3 us (median 6.3, p10 6.1, p90 6.7), in line with the 5.5 us #52764 measured standalone. The time went to the slowest rank's top-k instead, which the split-row top-k for K-pool rows addresses.
 
 AgentX concurrency 16 profile on GPUs 0-3 of `smci355-ccs-aus-m12-17`. Raw artifacts: `agentx_c16_profile_kvwin2_1217_m12/torch_profile` under `/data2/macui/glm53_fp8_stack`.
+
+## Split count of the verify sparse-attention kernel
+
+Nothing to gain: the split count the served entry picks is as fast as the best fixed one at every verify size.
+
+| Requests (6 rows each) | Served entry (us) | Best fixed split count (us) | Other split counts (us) |
+| ---: | ---: | ---: | --- |
+| 2 | 17.7 | 17.3 with 32 | 55.1 / 41.5 / 27.4 / 20.8 / 17.6 with 1 / 2 / 4 / 8 / 16 |
+| 4 | 23.0 | 22.7 with 8 | 56.4 / 43.2 / 29.3 / 28.0 / 26.5 with 1 / 2 / 4 / 16 / 32 |
+| 8 | 32.2 | 32.1 with 4 | 57.5 / 45.4 / 38.0 / 40.8 / 45.0 with 1 / 2 / 8 / 16 / 32 |
+| 12 | 35.1 | 41.0 with 8 | 57.7 / 47.8 / 42.9 / 52.6 / 60.1 with 1 / 2 / 4 / 16 / 32 |
+| 16 | 37.2 | 50.1 with 2 | 58.1 / 55.2 / 55.6 / 64.9 / 75.8 with 1 / 4 / 8 / 16 / 32 |
+
+Split-K launch plus its reduce, replayed from a CUDA graph on one MI355X: FP8 KV, 8.39 GiB pool, 16 heads, real 2,051-wide index rows.
+
+Raw artifacts: `/tmp/macui_argmax_tests/bench_dec_splits.py` in the `macui-glm53-fp8-agentx` container on `smci355-ccs-aus-m12-17`.
+
+## Tile width of the KDA state fold after verify (`KDA_FOLD_BLOCK_V`)
+
+At most 7 us per decode cycle: the fold takes 87 us at 8 requests in serving (about 10 us a request) and already moves its state at about 4 TB/s, so a wider tile than the NVIDIA-tuned 8 barely helps.
+
+| Requests | Tile 8 (us) | Tile 16 (us) | Tile 32 (us) | Tile 64 (us) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 14.9 | 14.8 | 16.6 | 16.9 |
+| 4 | 39.4 | 36.6 | 35.2 | 40.6 |
+| 8 | 72.5 | 65.1 | 66.5 | 70.5 |
+| 12 | 99.6 | 92.3 | 90.0 | 86.8 |
+| 16 | 136.2 | 124.9 | 124.2 | 129.9 |
+
+All 34 KDA layers in one launch replayed from a CUDA graph on one MI355X: 16 value heads, 64 x 128 fp32 state per head, 2 to 6 accepted tokens per request; every tile width gives the same bits.
+
+Raw artifacts: `/tmp/macui_argmax_tests/bench_fold.py` in the `macui-glm53-fp8-agentx` container on `smci355-ccs-aus-m12-17`; serving times from `agentx_c16_profile_topksplit_1217_m12` under `/data2/macui/glm53_fp8_stack`.
