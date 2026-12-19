@@ -409,3 +409,20 @@ No gain: a fused kernel is slower than the two launches at every verify size up 
 Every absorb block has to combine the split partials itself, so the fused kernel reads them once per output block where the reduce reads them once. Best of 24 tile and warp settings, replayed from a CUDA graph on one MI355X: 16 heads, 512-wide attention output, 256-wide value head.
 
 Raw artifacts: `/tmp/macui_argmax_tests/bench_reduce_absorb.py` in the `macui-glm53-fp8-agentx` container on `smci355-ccs-aus-m12-17`.
+
+## Shortest-prefill-first scheduling (`--schedule-policy shortest-prefill-first`)
+
+Not adopted: about +2.6 P90 interactivity at equal load, inside run-to-run spread. On the current stack it scores 247 to 253 only because it lightens the first 10 minutes of the measured hour.
+
+| AgentX concurrency 16, 3,600 s, m15-21, one run each | First-come-first-served | Shortest-prefill-first |
+| --- | ---: | ---: |
+| Stack as of #58902: P90 interactivity (tok/s/user) | 219.7 | 222.3 |
+| Stack as of #58902: requests started in the first 10 min | 481 | 484 |
+| Current stack: P90 interactivity (tok/s/user) | 233.5, 234.9 | 252.8, 247.4 |
+| Current stack: requests started in the first 10 min | 485, 485 | 402, 402 |
+| Current stack: ITL P90 in the last three 10-min windows (ms) | 4.19 / 3.51 / 3.40 | 4.36 / 3.86 / 3.55 |
+| Current stack: requests served, tok/s per GPU | 2,840, 28,692 | 2,816, 28,456 |
+
+With the flag on the current stack the warmup phase leaves the conversations at other turns, so the measured hour opens with 83 fewer requests; both flag runs show the same arrivals. Where the arrivals match, the flag is 4 to 10% worse. The run script now rejects such a run (`--compare-to`, `utilities/agentx_arrivals.py`).
+
+Raw artifacts: `agentx_c16_cand_1216_m15`, `agentx_c16_pr58902_spf_1218_m15`, `agentx_c16_stack_1218_m15`, `agentx_c16_stack_oldmono_1218_m15`, `agentx_c16_stack_spf_1218_m15` and `agentx_c16_stack_spf2_1218_m15` under `/data2/macui/glm53_fp8_stack` on `smci355-ccs-aus-m15-21`.
