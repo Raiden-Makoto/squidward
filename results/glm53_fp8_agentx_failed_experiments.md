@@ -426,3 +426,17 @@ Not adopted: about +2.6 P90 interactivity at equal load, inside run-to-run sprea
 With the flag on the current stack the warmup phase leaves the conversations at other turns, so the measured hour opens with 83 fewer requests; both flag runs show the same arrivals. Where the arrivals match, the flag is 4 to 10% worse. The run script now rejects such a run (`--compare-to`, `utilities/agentx_arrivals.py`).
 
 Raw artifacts: `agentx_c16_cand_1216_m15`, `agentx_c16_pr58902_spf_1218_m15`, `agentx_c16_stack_1218_m15`, `agentx_c16_stack_oldmono_1218_m15`, `agentx_c16_stack_spf_1218_m15` and `agentx_c16_stack_spf2_1218_m15` under `/data2/macui/glm53_fp8_stack` on `smci355-ccs-aus-m15-21`.
+
+## FP8 draft LM head (#52765) at TP8
+
+The draft's FP8 LM head runs on AITER's pre-shuffled FP8 GEMM, which accepts only output widths that are multiples of 64. The TP4 vocabulary shard is 38,720 rows (605 x 64); the TP8 shard is 19,360 (302.5 x 64), and draft graph capture fails with `gemm_a8w8_bpreshuffle failed for shape M=32, N=19360, K=4096 ... This GEMM is not supported!`.
+
+| FP8 pre-shuffled GEMM, K = 4,096, M = 1 / 32 / 64, MI355X | Output width | Result |
+| --- | ---: | --- |
+| TP4 shard | 38,720 | runs, max relative error 0.003 |
+| TP8 shard | 19,360 | rejected |
+| TP8 shard padded to the next multiple of 64 | 19,392 | runs, max relative error 0.003 |
+
+At TP8 the draft keeps the bf16 head (the TP8 recipe branch gates the FP8 head on the width). Padding the shard to 19,392 rows is not built or measured.
+
+Raw artifacts: `agentx_c16_tp8_smoke_preload_1221_m12` under `/data2/macui/glm53_fp8_stack` on `smci355-ccs-aus-m12-17`.
