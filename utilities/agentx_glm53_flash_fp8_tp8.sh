@@ -8,10 +8,8 @@
 # only by what the command line says: the SGLang checkout (--src), --server-arg and
 # --env. Everything is recorded in run_info.txt.
 #
-# TP8 is its own recipe, not the TP4 one with another --tp: it runs without the
-# GLM-5.3-Flash monokernel (TP4 only), and it leaves the quick all-reduce quantization
-# at the serving default, as the TP8 launch of run_glm53_flash.sh does (the TP4 AgentX
-# recipe pins it to NONE).
+# The recipe leaves the quick all-reduce quantization at the serving default, as the TP8
+# launch of run_glm53_flash.sh does.
 #
 # Run it INSIDE the serving container:
 #
@@ -102,7 +100,6 @@ recipe_server_cmd() {
         --watchdog-timeout 1800
         --enable-metrics
     )
-    [ -n "$MONO" ] && SERVER_CMD+=(--enable-amd-monokernel)
     [ "$PROFILE" = 1 ] && SERVER_CMD+=(--admin-api-key "$PROFILE_KEY")
     local extra
     for extra in "${SERVER_ARGS[@]:-}"; do
@@ -122,16 +119,15 @@ ACTIVATION_LINES=(
 
 # ---- arguments -------------------------------------------------------------------
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
-NAME=""; CONC=""; MONO=""; SRC=""; GPUS="0,1,2,3,4,5,6,7"; DURATION=3600
+NAME=""; CONC=""; SRC=""; GPUS="0,1,2,3,4,5,6,7"; DURATION=3600
 OUT_ROOT="/data2/macui/glm53_fp8_stack"; DRY_RUN=0; PROFILE=0; COMPARE_TO=""
 declare -a SERVER_ARGS=() EXTRA_ENV=() EXPECT=()
 
-usage() { sed -n '2,34p' "$0"; exit 1; }
+usage() { sed -n '2,32p' "$0"; exit 1; }
 while [[ $# -gt 0 ]]; do
     case $1 in
         --name)       NAME="$2"; shift 2 ;;
         --conc)       CONC="$2"; shift 2 ;;
-        --mono)       echo "ABORT: the GLM-5.3-Flash monokernel is TP4 only; this recipe runs without it" >&2; exit 1 ;;
         --src)        SRC="$2"; shift 2 ;;
         --gpus)       GPUS="$2"; shift 2 ;;
         --duration)   DURATION="$2"; shift 2 ;;
@@ -159,7 +155,6 @@ for kv in "${EXPECT[@]:-}"; do [ -z "$kv" ] || [[ "$kv" =~ =[0-9]+$ ]] || die "-
 
 [ -n "$SRC" ] || SRC="$(git -C "$HERE" rev-parse --show-toplevel 2>/dev/null)" || die "cannot find the SGLang checkout; pass --src"
 SRC="$(cd "$SRC" && pwd)" || die "--src does not exist"
-[ -z "$MONO" ] || MONO="$(cd "$MONO" && pwd)" || die "--mono does not exist"
 PORT=$((PORT_BASE + CONC))
 RUN_DIR="$OUT_ROOT/$NAME"
 AIPERF_RUNTIME_DIR="${AIPERF_RUNTIME_DIR:-/sgl-workspace/agentx-runtime/aiperf-$PORT}"
@@ -174,17 +169,12 @@ gpu_used_max_mib() {
 servers_running() { pgrep -f -- "-m sglang\.launch_server" 2>/dev/null | wc -l; }
 
 for tool in rocm-smi fuser python3 git curl; do command -v "$tool" >/dev/null 2>&1 || die "'$tool' is not on PATH (run this inside the serving container)"; done
-for path in "$PWD" "$SRC" "$MONO"; do case "$path" in /data2|/data2/*) die "active source or working directory under /data2: $path" ;; esac; done
+for path in "$PWD" "$SRC"; do case "$path" in /data2|/data2/*) die "active source or working directory under /data2: $path" ;; esac; done
 [ -d "$MODEL_PATH" ] || die "model not found at $MODEL_PATH"
 [ -f "$IX/benchmarks/benchmark_lib.sh" ] || die "InferenceX checkout not found at $IX"
 [ "$(git -C "$IX" rev-parse --short=8 HEAD)" = "$IX_REV" ] || die "InferenceX at $IX is $(git -C "$IX" rev-parse --short=8 HEAD), the recipe pins $IX_REV"
 SRC_STATE="$(checkout_state "$SRC")"
 [[ "$SRC_STATE" == *" dirty=0" ]] || die "SGLang checkout $SRC is not clean: $SRC_STATE"
-MONO_STATE="none"
-if [ -n "$MONO" ]; then
-    MONO_STATE="$(checkout_state "$MONO")"
-    [[ "$MONO_STATE" == *" dirty=0" ]] || die "monokernel checkout $MONO is not clean: $MONO_STATE"
-fi
 [ "$(cat /proc/sys/kernel/numa_balancing 2>/dev/null)" = 0 ] || die "/proc/sys/kernel/numa_balancing is not 0"
 cap_eff=$(awk '/^CapEff:/ {print $2}' /proc/self/status)
 (( (0x$cap_eff >> 23) & 1 )) || die "CAP_SYS_NICE is not held; the TP workers would run without NUMA affinity"
@@ -195,7 +185,7 @@ busy=$(gpu_used_max_mib)
 [ "${busy:-0}" -le 4096 ] || die "a GPU on this host is in use (max ${busy} MiB); runs need the whole host idle"
 
 export HIP_VISIBLE_DEVICES="$GPUS"
-export PYTHONPATH="${MONO:+$MONO:}$SRC/python"
+export PYTHONPATH="$SRC/python"
 # TileLang's HIP stub (libstub_hip.so) answers hipGetDevicePropertiesR0600 with the legacy
 # struct, so AITER reads the clock rate as the wave size and launches top-k with an invalid
 # block. Preloading the real runtime makes it win symbol lookup over the stub.
@@ -222,7 +212,6 @@ run_info() {
     echo "image: $IMAGE"
     echo "model: $MODEL_ID  $MODEL_PATH"
     echo "sglang: $SRC  $SRC_STATE"
-    echo "monokernel: ${MONO:-off}  $MONO_STATE"
     echo "aiter: $AITER_DIR  $AITER_STATE"
     echo "torch: $TORCH_VERSION"
     echo "script: $(git -C "$HERE" log -1 --format=%h -- "$HERE/$(basename "$0")" 2>/dev/null) $(checkout_state "$(git -C "$HERE" rev-parse --show-toplevel)")"
@@ -411,7 +400,7 @@ EXCEPTIONS=$(log_count 'Scheduler hit an exception')
 [ "$CLIENT_RC" = 0 ] || PROBLEMS+=("client exit $CLIENT_RC")
 [ "$EXCEPTIONS" = 0 ] || PROBLEMS+=("$EXCEPTIONS scheduler exceptions")
 {
-    echo "run: $NAME   concurrency $CONC   sglang $SRC_STATE   monokernel $MONO_STATE"
+    echo "run: $NAME   concurrency $CONC   sglang $SRC_STATE"
     echo "requests: 200 OK $(requests_ok), other status $(requests_other), scheduler exceptions $EXCEPTIONS"
     echo "decode lines $(log_count 'Decode batch'), prefill lines $(log_count 'Prefill batch'), mean accept length $(grep -a 'Decode batch' "$SERVER_LOG" | grep -o 'accept len: [0-9.]*' | awk '{s += $3; n++} END {if (n) printf "%.2f", s / n}')"
     for line in "${ACTIVATION_LINES[@]}"; do echo "activation: $(log_count "$line") lines of: $line"; done
