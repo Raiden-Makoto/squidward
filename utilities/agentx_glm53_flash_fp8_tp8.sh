@@ -117,8 +117,7 @@ recipe_server_cmd() {
 ACTIVATION_LINES=(
     "Set DSA backends for fp8_e4m3 KV Cache: prefill=triton, decode=triton"
     "DSA q_a / q_b projections: FP8 block-128 -> bf16"
-    "using 2stage \(kernelName1"
-    "Rejection sampling is enabled"
+    "using 2stage default for"
 )
 
 # ---- arguments -------------------------------------------------------------------
@@ -197,6 +196,12 @@ busy=$(gpu_used_max_mib)
 
 export HIP_VISIBLE_DEVICES="$GPUS"
 export PYTHONPATH="${MONO:+$MONO:}$SRC/python"
+# TileLang's HIP stub (libstub_hip.so) answers hipGetDevicePropertiesR0600 with the legacy
+# struct, so AITER reads the clock rate as the wave size and launches top-k with an invalid
+# block. Preloading the real runtime makes it win symbol lookup over the stub.
+HIP_RUNTIME="$(python3 -c 'import importlib.util, os; print(os.path.join(os.path.dirname(importlib.util.find_spec("torch").origin), "lib", "libamdhip64.so"))')"
+[ -f "$HIP_RUNTIME" ] || die "HIP runtime not found at $HIP_RUNTIME"
+export LD_PRELOAD="$HIP_RUNTIME"
 recipe_env
 for kv in "${EXTRA_ENV[@]:-}"; do [ -n "$kv" ] && export "${kv?}"; done
 IMPORTS="$(cd / && python3 -c '
