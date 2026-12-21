@@ -82,7 +82,10 @@ class TestMoeDownPrefillGfx950(CustomTestCase):
             self.aiter.QuantType.per_1x128,
             self.aiter.ActivationType.Silu,
         )
-        for tok in (self.M.MIN_TOK_BY_INTER[self.INTER], self.M.MIN_TOK_BY_INTER[self.INTER] + 333):
+        for tok in (
+            self.M.MIN_TOK_BY_INTER[self.INTER],
+            self.M.MIN_TOK_BY_INTER[self.INTER] + 333,
+        ):
             x, ids, wts = self._case(tok)
             self.assertTrue(self._supported(x, ids, w13, w2, s2))
             ref = fused_moe(
