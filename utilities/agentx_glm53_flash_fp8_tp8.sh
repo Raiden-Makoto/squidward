@@ -22,6 +22,8 @@
 #   #51128  faster MoE router
 #   #52764  k-pool DSA indexer split across attention TP ranks
 #   #52765  lighter NextN draft step (its FP8 draft LM head stays off at TP8: bf16 head)
+#   #57120  faster FP8 MoE GEMMs (row table and prefill down GEMM), with the TP8 rows and
+#           the intermediate-256 down GEMM added on this branch
 # Nothing else is applied.
 #
 # Run it INSIDE the serving container:
@@ -59,7 +61,7 @@ IMAGE="${IMAGE:-rocm/sgl-dev:v1.0.0-rocm724-mi35x-20261208}"
 IX="${IX:-/sgl-workspace/InferenceX}"
 IX_REV=bee3405c
 TP=8
-STACK_PRS="#41615 #48806 #53959 #54755 #55165 #56111 #51128 #52764 #52765"
+STACK_PRS="#41615 #48806 #53959 #54755 #55165 #56111 #51128 #52764 #52765 #57120"
 MTP_STEPS=5
 GOLDEN_AL=3.6            # InferenceX's committed GLM-5.3-Flash acceptance length for MTP5
 MEM_FRACTION_STATIC=0.85
@@ -129,6 +131,7 @@ ACTIVATION_LINES=(
     "Set DSA backends for fp8_e4m3 KV Cache: prefill=triton, decode=triton"
     "DSA q_a / q_b projections: FP8 block-128 -> bf16"
     "using 2stage default for"
+    "moe down_prefill: gfx950 prefill down GEMM kernels active"
 )
 
 # ---- arguments -------------------------------------------------------------------
@@ -137,7 +140,7 @@ NAME=""; CONC=""; SRC=""; GPUS="0,1,2,3,4,5,6,7"; DURATION=3600
 OUT_ROOT="/data2/macui/glm53_fp8_stack"; DRY_RUN=0; PROFILE=0; COMPARE_TO=""
 declare -a SERVER_ARGS=() EXTRA_ENV=() EXPECT=()
 
-usage() { sed -n '2,46p' "$0"; exit 1; }
+usage() { sed -n '2,48p' "$0"; exit 1; }
 while [[ $# -gt 0 ]]; do
     case $1 in
         --name)       NAME="$2"; shift 2 ;;
