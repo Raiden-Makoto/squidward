@@ -11,6 +11,19 @@
 # The recipe leaves the quick all-reduce quantization at the serving default, as the TP8
 # launch of run_glm53_flash.sh does.
 #
+# Pull requests applied on this branch (sgl-project/sglang, on main of 2026-12-09); the
+# same list is written to run_info.txt and the run summary (STACK_PRS below):
+#   #41615  Triton sparse attention for GLM-5.3 on gfx950 (with the prefill KV window)
+#   #48806  FP8 E4M3 KV cache for Triton sparse attention
+#   #53959  MTP-verify indexer logits balanced over real request lengths
+#   #54755  EAGLE draft trees (topk > 1)
+#   #55165  simulated acceptance length for EAGLE draft trees
+#   #56111  rejection sampling for EAGLE draft trees
+#   #51128  faster MoE router
+#   #52764  k-pool DSA indexer split across attention TP ranks
+#   #52765  lighter NextN draft step (its FP8 draft LM head stays off at TP8: bf16 head)
+# Nothing else is applied.
+#
 # Run it INSIDE the serving container:
 #
 #   utilities/agentx_glm53_flash_fp8_tp8.sh --name <run> --conc 16|32|48 [options]
@@ -46,6 +59,7 @@ IMAGE="${IMAGE:-rocm/sgl-dev:v1.0.0-rocm724-mi35x-20261208}"
 IX="${IX:-/sgl-workspace/InferenceX}"
 IX_REV=bee3405c
 TP=8
+STACK_PRS="#41615 #48806 #53959 #54755 #55165 #56111 #51128 #52764 #52765"
 MTP_STEPS=5
 GOLDEN_AL=3.6            # InferenceX's committed GLM-5.3-Flash acceptance length for MTP5
 MEM_FRACTION_STATIC=0.85
@@ -123,7 +137,7 @@ NAME=""; CONC=""; SRC=""; GPUS="0,1,2,3,4,5,6,7"; DURATION=3600
 OUT_ROOT="/data2/macui/glm53_fp8_stack"; DRY_RUN=0; PROFILE=0; COMPARE_TO=""
 declare -a SERVER_ARGS=() EXTRA_ENV=() EXPECT=()
 
-usage() { sed -n '2,32p' "$0"; exit 1; }
+usage() { sed -n '2,46p' "$0"; exit 1; }
 while [[ $# -gt 0 ]]; do
     case $1 in
         --name)       NAME="$2"; shift 2 ;;
@@ -212,6 +226,7 @@ run_info() {
     echo "image: $IMAGE"
     echo "model: $MODEL_ID  $MODEL_PATH"
     echo "sglang: $SRC  $SRC_STATE"
+    echo "applied PRs (sgl-project/sglang): $STACK_PRS"
     echo "aiter: $AITER_DIR  $AITER_STATE"
     echo "torch: $TORCH_VERSION"
     echo "script: $(git -C "$HERE" log -1 --format=%h -- "$HERE/$(basename "$0")" 2>/dev/null) $(checkout_state "$(git -C "$HERE" rev-parse --show-toplevel)")"
@@ -401,6 +416,7 @@ EXCEPTIONS=$(log_count 'Scheduler hit an exception')
 [ "$EXCEPTIONS" = 0 ] || PROBLEMS+=("$EXCEPTIONS scheduler exceptions")
 {
     echo "run: $NAME   concurrency $CONC   sglang $SRC_STATE"
+    echo "applied PRs (sgl-project/sglang): $STACK_PRS"
     echo "requests: 200 OK $(requests_ok), other status $(requests_other), scheduler exceptions $EXCEPTIONS"
     echo "decode lines $(log_count 'Decode batch'), prefill lines $(log_count 'Prefill batch'), mean accept length $(grep -a 'Decode batch' "$SERVER_LOG" | grep -o 'accept len: [0-9.]*' | awk '{s += $3; n++} END {if (n) printf "%.2f", s / n}')"
     for line in "${ACTIVATION_LINES[@]}"; do echo "activation: $(log_count "$line") lines of: $line"; done
