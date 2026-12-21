@@ -169,6 +169,9 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
             and envs.SGLANG_USE_AITER.get()
             and weight.dim() == 2
             and weight.dtype == torch.bfloat16
+            # AITER's pre-shuffled FP8 GEMM takes output widths in multiples of 64.
+            # The TP8 vocabulary shard (19,360) is not one, so it keeps the bf16 head.
+            and weight.shape[0] % 64 == 0
         ):
             self.logits_processor.set_fp8_lm_head(weight)
 
