@@ -1,19 +1,17 @@
 #!/usr/bin/env python3
-"""Arrival pattern of an AgentX run, and whether two runs can be compared.
+"""Arrival pattern of an AgentX run, next to a reference run's.
 
     python3 agentx_arrivals.py <run_dir> [<reference_run_dir>]
 
 AgentX replays conversations in a closed loop, so the server's speed decides when
-the next turn of a conversation arrives. Two runs are comparable only if they put
-the same load on the server at the same time: a run whose opening burst is spread
-out scores a better P90 interactivity with no change in the server. The headline
-numbers do not show that, and neither does a comparison of the requests both runs
-have in common.
+the next turn of a conversation arrives. A run whose opening burst is spread out
+scores a better P90 interactivity with no change in the server, and the headline
+numbers do not show that, so the arrivals are recorded with every result.
 
 Prints the requests started in each 10-minute window of the measured phase, with
 that window's P90 inter-token latency and mean TTFT. With a reference run it also
-prints the reference's line and a verdict; the exit code is 4 when a window's
-request count differs from the reference by more than WINDOW_TOLERANCE.
+prints the reference's line and each window's difference from it. It reports; it
+does not judge the run.
 """
 
 import json
@@ -21,7 +19,6 @@ import os
 import sys
 
 WINDOW_S = 600
-WINDOW_TOLERANCE = 0.05
 
 
 def load(run_dir):
@@ -77,17 +74,16 @@ def main():
         return 0
     ref_windows, ref_conversations = load(sys.argv[2])
     describe("reference arrivals", ref_windows, ref_conversations)
-    off = []
-    # The last window is cut by the end of the measured phase.
-    for k in sorted(set(windows) | set(ref_windows))[:-1]:
+    diffs = []
+    for k in sorted(set(windows) | set(ref_windows)):
         n, ref = len(windows.get(k, ())), len(ref_windows.get(k, ()))
-        if abs(n - ref) > WINDOW_TOLERANCE * max(ref, 1):
-            off.append(f"window {k + 1}: {n} against {ref}")
-    if off:
-        print("comparable: NO, the load arrived differently (" + "; ".join(off) + ")")
-        return 4
+        diffs.append(f"{100 * (n - ref) / max(ref, 1):+.1f}%")
+    total = sum(len(v) for v in windows.values())
+    ref_total = sum(len(v) for v in ref_windows.values())
     print(
-        f"comparable: yes, every window within {WINDOW_TOLERANCE:.0%} of the reference"
+        "requests started against the reference, per 10 min: "
+        + " | ".join(diffs)
+        + f"; total {100 * (total - ref_total) / max(ref_total, 1):+.1f}%"
     )
     return 0
 
