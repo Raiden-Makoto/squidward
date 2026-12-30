@@ -1421,6 +1421,10 @@ class Envs:
     SGLANG_ROCM_MOE_DOWN_PREFILL = EnvBool(True)
     # gfx950 FP8 block-scale MoE gate/up + down GEMMs for decode at intermediate 256 (kernels/ops/moe/decode_i256_gfx950)
     SGLANG_ROCM_MOE_DECODE_I256 = EnvBool(True)
+    # gfx950 two-launch register-resident hc_fn prefill kernels for mHC (M=2048..16384)
+    SGLANG_ROCM_MHC_PREFILL_2L = EnvBool(True)
+    # gfx950 fused TP8 Lamport all-reduce + mHC boundary kernel for decode (M=1..256)
+    SGLANG_ROCM_MHC_LAMPORT_AR = EnvBool(True)
     SGLANG_ROCM_SMALLM_FP8_BS = EnvBool(True)
     # gfx950 GLM-5.3 prefill sparse attention reads the KV pool through a window below
     # 2 GiB so Triton keeps its buffer-op lowering (kernels/ops/attention/dsa/triton_sparse_mla)

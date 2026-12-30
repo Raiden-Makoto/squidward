@@ -21,6 +21,9 @@ from sglang.kernels.ops.layernorm import mhc_post_pre_norm_gfx950
 from sglang.kernels.ops.layernorm.mhc import hc_contract
 from sglang.kernels.ops.layernorm.mhc import hc_post as _hc_post_fn
 from sglang.kernels.ops.layernorm.mhc import hc_pre as _hc_pre_fn
+from sglang.kernels.ops.layernorm.mhc_post_pre_norm_gfx950 import (
+    lamport_ar as mhc_lamport_ar_gfx950,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.batch_overlap.two_batch_overlap import (
@@ -1296,7 +1299,34 @@ class Glm5NextDecoderLayer(nn.Module):
         # On gfx950 one launch runs each boundary. Elsewhere hc_ffn_post_pre saves one
         # of the three launches in front of the FFN, for few tokens.
         self._mhc_one_launch = mhc_one_launch
+        self._mhc_prefill_2l = (
+            self._mhc_one_launch
+            and mhc_post_pre_norm_gfx950.prefill_2l_supported(
+                hc_mult=config.hc_mult,
+                hidden_size=config.hidden_size,
+                dtype=self.input_layernorm.weight.dtype,
+            )
+        )
+        parallel = get_parallel()
+        self._mhc_lamport_ar = (
+            self._mhc_one_launch
+            and not is_nextn
+            and parallel.pp_size == 1
+            and not parallel.attn_dp_enabled
+            and parallel.attn_cp_size == 1
+            and not parallel.enable_attn_tp_input_scattered
+            and not is_moe_input_scattered_across_dp_ranks()
+            and not is_dense_ffn_fully_dp()
+            and mhc_lamport_ar_gfx950.supported(
+                hc_mult=config.hc_mult,
+                hidden_size=config.hidden_size,
+                dtype=self.input_layernorm.weight.dtype,
+                tp_group=parallel.tp_group,
+            )
+        )
         self._hc_attn_fn_packed = self._hc_ffn_fn_packed = None
+        self._hc_attn_fn_prefill_2l = self._hc_ffn_fn_prefill_2l = None
+        self._hc_attn_fn_lamport = self._hc_ffn_fn_lamport = None
         mhc = None
         if self.config.mhc:
             mhc = MHCState(
@@ -1313,6 +1343,12 @@ class Glm5NextDecoderLayer(nn.Module):
                 ),
                 hc_attn_post_pre=(
                     self._hc_attn_post_pre_one_launch if self._mhc_one_launch else None
+                ),
+                hc_ffn_ar_post_pre=(
+                    self._hc_ffn_ar_post_pre if self._mhc_lamport_ar else None
+                ),
+                hc_attn_ar_post_pre=(
+                    self._hc_attn_ar_post_pre if self._mhc_lamport_ar else None
                 ),
                 defers_ffn_update=(
                     self._mhc_one_launch
@@ -1447,6 +1483,22 @@ class Glm5NextDecoderLayer(nn.Module):
         self._hc_ffn_fn_packed = bind_or_assign(
             self._hc_ffn_fn_packed, pack(self.hc_ffn_fn.data)
         )
+        if self._mhc_prefill_2l:
+            pack_2l = mhc_post_pre_norm_gfx950.pack_hc_fn_prefill_2l
+            self._hc_attn_fn_prefill_2l = bind_or_assign(
+                self._hc_attn_fn_prefill_2l, pack_2l(self.hc_attn_fn.data)
+            )
+            self._hc_ffn_fn_prefill_2l = bind_or_assign(
+                self._hc_ffn_fn_prefill_2l, pack_2l(self.hc_ffn_fn.data)
+            )
+        if self._mhc_lamport_ar:
+            pack_lp = mhc_lamport_ar_gfx950.pack_hc_fn_lamport
+            self._hc_attn_fn_lamport = bind_or_assign(
+                self._hc_attn_fn_lamport, pack_lp(self.hc_attn_fn.data)
+            )
+            self._hc_ffn_fn_lamport = bind_or_assign(
+                self._hc_ffn_fn_lamport, pack_lp(self.hc_ffn_fn.data)
+            )
 
     _refresh_after_direct_weight_update = _pack_hc_fn
 
@@ -1475,6 +1527,7 @@ class Glm5NextDecoderLayer(nn.Module):
     def _hc_attn_post_pre_one_launch(self, **operands):
         return self._hc_post_pre_one_launch(
             hc_fn_packed=self._hc_attn_fn_packed,
+            hc_fn_prefill_2l=self._hc_attn_fn_prefill_2l,
             hc_scale=self.hc_attn_scale,
             hc_base=self.hc_attn_base,
             **operands,
@@ -1483,6 +1536,44 @@ class Glm5NextDecoderLayer(nn.Module):
     def _hc_ffn_post_pre_one_launch(self, **operands):
         return self._hc_post_pre_one_launch(
             hc_fn_packed=self._hc_ffn_fn_packed,
+            hc_fn_prefill_2l=self._hc_ffn_fn_prefill_2l,
+            hc_scale=self.hc_ffn_scale,
+            hc_base=self.hc_ffn_base,
+            **operands,
+        )
+
+    def _hc_ar_post_pre_lamport(self, hidden_states, hc_fn_lamport, **operands):
+        if (
+            hc_fn_lamport is None
+            or hidden_states.shape[0] > mhc_lamport_ar_gfx950.MAX_ROWS
+            or is_batch_invariant_mode_enabled()
+        ):
+            return None
+        boundary = mhc_lamport_ar_gfx950.mhc_lamport_ar_post_pre_norm(
+            hidden_states,
+            hc_fn_lamport=hc_fn_lamport,
+            **operands,
+            tp_group=get_parallel().tp_group,
+            rms_eps=self.config.rms_norm_eps,
+            hc_eps=self.config.hc_eps,
+            sinkhorn_iters=self.config.hc_sinkhorn_iters,
+            post_mult_value=_MHC_POST_MULT_VALUE,
+        )
+        if boundary is None:
+            return None
+        return *boundary, True
+
+    def _hc_attn_ar_post_pre(self, **operands):
+        return self._hc_ar_post_pre_lamport(
+            hc_fn_lamport=self._hc_attn_fn_lamport,
+            hc_scale=self.hc_attn_scale,
+            hc_base=self.hc_attn_base,
+            **operands,
+        )
+
+    def _hc_ffn_ar_post_pre(self, **operands):
+        return self._hc_ar_post_pre_lamport(
+            hc_fn_lamport=self._hc_ffn_fn_lamport,
             hc_scale=self.hc_ffn_scale,
             hc_base=self.hc_ffn_base,
             **operands,
